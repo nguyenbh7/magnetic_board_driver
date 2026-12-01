@@ -166,6 +166,7 @@ enum Message {
     ApplyHdmmMarkerCoordinates,
     ClearHdmmMarkerCoordinates,
     CopyRigidStatus,
+    ResetTrackingFault,
     ReceivedBoardPresence(BoardPresence),
     ResetBoardDisplacement(u16),
     CalibrateBoardMagnet(u16),
@@ -462,9 +463,29 @@ struct Context {
     log_notice: String,
     stream_status: String,
     received_stream_frames: u64,
+    latest_tracking_frame_us: Option<u64>,
+    tracking_fault_events: Vec<TrackingFaultEvent>,
+}
+
+struct TrackingFaultEvent {
+    action: &'static str,
+    unix_ms: u128,
+    sample_or_frame_us: Option<u64>,
+    replay: bool,
+    frame_count: u64,
+    reason: String,
 }
 
 impl Context {
+    fn record_tracking_fault_event(&mut self, action: &'static str, device_us: Option<u64>, reason: String) {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        self.tracking_fault_events.push(TrackingFaultEvent {
+            action, unix_ms, sample_or_frame_us: device_us,
+            replay: self.offline_replay.is_some(), frame_count: self.received_stream_frames, reason,
+        });
+    }
+
     fn activate_gk_profile(&mut self, profile: RigidProfile, background: Option<[[[f64; 3]; 16]; 3]>) {
         let dimensions = std::array::from_fn(|i| MagnetDimensions {
             diameter_mm: profile.magnets[i].diameter_mm,
@@ -612,19 +633,22 @@ fn live_hall_range_status(context: &Context) -> String {
 }
 
 /// Only a detected raw discontinuity can latch this input guard.
-fn critical_rigid_input_reason(context: &Context) -> Option<String> {
-    let sensor_trace::SuddenRawStep { board_id, sensor, axis, delta_mt } =
-        context.sensor_traces.latched_raw_step()?;
-    Some(format!(
+fn critical_rigid_input_reason(step: sensor_trace::SuddenRawStep) -> String {
+    let sensor_trace::SuddenRawStep { board_id, sensor, axis, delta_mt, .. } = step;
+    format!(
         "raw Board {board_id} sensor {sensor} {} sudden {delta_mt:.2} mT step (>8 mT within 0.25 s)",
         ["Bx", "By", "Bz"][axis],
-    ))
+    )
 }
 
 fn raw_input_fault_status(reason: &str) -> String {
     format!(
-        "SUSPECTED DIGITAL WRAPAROUND — {reason}. Rigid pose, HDMM prediction and independent fits suspended. Prior motion plots are frozen. Raw traces and acquisition continue. Start a new acquisition or restart offline replay after review."
+        "SUSPECTED DIGITAL WRAPAROUND — {reason}. Rigid pose, HDMM prediction and independent fits suspended. Prior motion plots are frozen. Raw traces and acquisition continue. Review the field before acknowledging this fault."
     )
+}
+
+fn tracking_fault_reset_button() -> iced::widget::Button<'static, Message> {
+    button("Reset Tracking Fault").on_press(Message::ResetTrackingFault)
 }
 
 fn board_presence_text(presence: &BoardPresence) -> String {
@@ -868,6 +892,14 @@ fn all_diagnostics_text(context: &Context) -> String {
     if !context.log_notice.is_empty() { lines.push(format!("Log notice: {}", context.log_notice)); }
     if let Some(path) = &context.log_file_path { lines.push(format!("Log filename (current or last): {}", path.display())); }
     lines.push(rigid_fit_status_text(&context.rigid_fit.summary()));
+    for event in &context.tracking_fault_events {
+        let device = event.sample_or_frame_us.map_or_else(|| "unavailable".into(), |t| t.to_string());
+        lines.push(format!(
+            "Tracking fault {} | host Unix ms {} | device {} (us) {} | {} frame {} | {}",
+            event.action, event.unix_ms, if event.action == "latched" { "sample" } else { "latest frame" },
+            device, if event.replay { "replay" } else { "live" }, event.frame_count, event.reason,
+        ));
+    }
 
     for summary in context.live_fits.board_summaries() {
         lines.push(board_cadence_text(&summary));
@@ -1208,6 +1240,7 @@ fn ingest_board_frame(
 ) -> Task<Message> {
     context.received_stream_frames =
         context.received_stream_frames.saturating_add(1);
+    context.latest_tracking_frame_us = Some(frame.base_time_us);
     if !from_replay {
         context.stream_status = "receiving".to_string();
     }
@@ -1226,9 +1259,11 @@ fn ingest_board_frame(
     // synchronized input set. The raw trace and optional original-source
     // logging continue for forensic review. No unwrapping is attempted.
     if context.rigid_fit.input_unreliable().is_none() {
-        if let Some(reason) = critical_rigid_input_reason(context) {
+        if let Some(step) = context.sensor_traces.latched_raw_step() {
+            let reason = critical_rigid_input_reason(step);
             context.rigid_fit.block_unreliable_input(reason.clone());
-            context.live_fits.set_fit_enabled(false);
+            context.live_fits.suspend_for_input_fault();
+            context.record_tracking_fault_event("latched", Some(step.time_us), reason.clone());
             // Any in-progress GK calibration capture is also compromised.
             // Do not let discontinuous data become a new calibration reference.
             if context.gk_calibration.capturing.take().is_some() {
@@ -2511,6 +2546,19 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             context.rigid_fit.apply_completion(completion);
             Task::none()
         }
+        Message::ResetTrackingFault => {
+            let Some(reason) = context.rigid_fit.input_unreliable().map(str::to_owned) else {
+                return Task::none();
+            };
+            context.sensor_traces.acknowledge_raw_steps();
+            context.rigid_fit.acknowledge_input_fault();
+            context.live_fits.resume_after_input_fault(
+                context.tracking_mode == TrackingMode::Independent
+                    && !context.magnet_setup.recalibration_required,
+            );
+            context.record_tracking_fault_event("manually reset", context.latest_tracking_frame_us, reason);
+            Task::none()
+        }
         Message::CopyRigidStatus => {
             iced::clipboard::write(rigid_fit_status_text(&context.rigid_fit.summary()))
         }
@@ -3175,11 +3223,15 @@ fn view(context: &Context) -> Element<'_, Message> {
                 context.received_stream_frames,
             )),
             text(board_presence_text(&context.board_presence)),
-            text(context.rigid_fit.input_unreliable()
-                .map(raw_input_fault_status)
-                .unwrap_or_else(|| "Input QC: no raw-step fault latched.".into()))
-                .width(Length::Fill)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            if let Some(reason) = context.rigid_fit.input_unreliable() {
+                Element::from(row![
+                    text(raw_input_fault_status(reason))
+                        .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    tracking_fault_reset_button(),
+                ].spacing(10))
+            } else {
+                Element::from(text("Input QC: no raw-step fault latched."))
+            },
             text(live_hall_range_status(context))
                 .width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
@@ -3721,13 +3773,14 @@ fn view(context: &Context) -> Element<'_, Message> {
             // from the rotation/HDMM monitor to be noticed while tracking.
             container(
                 column![
-                    text(if rigid.input_unreliable.is_some() {
-                        "TRACKING INVALID — RAW-STEP FAULT"
+                    if rigid.input_unreliable.is_some() {
+                        Element::from(row![
+                            text("TRACKING INVALID — RAW-STEP FAULT").size(19).color(input_qc_color),
+                            tracking_fault_reset_button(),
+                        ].spacing(8).wrap())
                     } else {
-                        "Rigid-body input validity"
-                    })
-                    .size(if rigid.input_unreliable.is_some() { 19 } else { 14 })
-                    .color(input_qc_color),
+                        Element::from(text("Rigid-body input validity").size(14).color(input_qc_color))
+                    },
                     text(input_qc_banner)
                         .size(if rigid.input_unreliable.is_some() { 16 } else { 12 })
                         .color(input_qc_color)
@@ -3861,7 +3914,7 @@ fn view(context: &Context) -> Element<'_, Message> {
         } else {
             for summary in summaries {
                 let fit_text = match (rigid.input_unreliable.as_ref(), &summary.result) {
-                    (Some(_), _) => "INVALID CURRENT INPUT — prior independent pose is not current; fitting suspended.".into(),
+                    (Some(_), _) => "INVALID CURRENT INPUT — independent fitting suspended.".into(),
                     (None, Some(result)) => format!(
                         "Position: x={:.2} mm, y={:.2} mm, z={:.2} mm    Residual RMS: {:.4} mT    Sensors: {}    Fit scale: {:.3e}",
                         result.position.0,
@@ -4353,6 +4406,46 @@ mod tracking_mode_ui_tests {
         assert!(!summary.xyz_history.is_empty() && !summary.rotation_history.is_empty());
         assert!(summary.hdmm_history.is_empty());
 
+        let mut fault_frame = BoardFrame {
+            sensor_mask: 0xffff, base_time_us: 160_000, frame_id: 2, ..Default::default()
+        };
+        fault_frame.samples[12].bz_ut = 4500.;
+        let _ = update(&mut context, Message::ReceivedStreamFrame(fault_frame.clone()));
+        fault_frame.frame_id += 1;
+        fault_frame.base_time_us += 30_000;
+        fault_frame.samples[12].bz_ut = -4500.;
+        let _ = update(&mut context, Message::ReceivedStreamFrame(fault_frame));
+        assert!(context.rigid_fit.input_unreliable().is_some());
+        let _ = update(&mut context, Message::ResetTrackingFault);
+        assert!(context.rigid_fit.input_unreliable().is_none());
+        assert!(context.marker_free_stage && context.rigid_fit.enabled());
+        assert_eq!(context.magnet_setup.applied, sizes);
+        assert!(context.gk_calibration.background.is_some());
+        assert!(context.cbct_geometry.is_some() && context.gk_calibration.cad_mapping_approved);
+        let mut fresh = None;
+        for cycle in 0..2 {
+            for board_id in 0..3 {
+                let mut frame = BoardFrame {
+                    board_id, frame_id: 4 + cycle, sensor_mask: 0xffff,
+                    base_time_us: 230_000 + u64::from(cycle)*30_000 + u64::from(board_id),
+                    ..Default::default()
+                };
+                for (sample, field) in frame.samples.iter_mut().zip(raw[board_id as usize]) {
+                    sample.bx_ut = (1000. * field[0]) as f32;
+                    sample.by_ut = (1000. * field[1]) as f32;
+                    sample.bz_ut = (1000. * field[2]) as f32;
+                }
+                fresh = context.rigid_fit.receive_frame(&frame, true).or(fresh);
+            }
+            if cycle == 0 { assert!(fresh.is_none(), "requires fresh synchronization"); }
+        }
+        let _ = update(&mut context, Message::RigidFitCompleted(fresh.unwrap().run()));
+        let resumed = context.rigid_fit.summary();
+        assert!(resumed.result.is_some() && !resumed.hdmm_point_ready);
+        assert_eq!(resumed.xyz_history.len(), summary.xyz_history.len() + 1);
+        assert!(resumed.xyz_history.last().unwrap().break_before);
+        assert!(resumed.rotation_history.last().unwrap().break_before);
+
         // Both fits are invalidated again when dimensions change.
         let _ = update(&mut context, Message::SelectMagnetSize(0, MagnetSizeChoice::Small));
         let _ = update(&mut context, Message::ApplyMagnetDimensions);
@@ -4801,13 +4894,45 @@ mod tracking_mode_ui_tests {
         let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Independent));
         assert!(!context.live_fits.fit_enabled());
 
-        assert_eq!(context.log_queue.len(), 3);
-        for (frame, expected_z) in context.log_queue.drain(..).zip([7100.0, -7100.0, 50.0]) {
+        let _ = update(&mut context, Message::ResetTrackingFault);
+        assert!(context.rigid_fit.input_unreliable().is_none());
+        assert!(context.live_fits.fit_enabled());
+        assert!(Arc::ptr_eq(context.file_writer.as_ref().unwrap(), &writer));
+        assert!(context.log_write_in_progress);
+        assert_eq!(context.received_stream_frames, 3);
+        assert!(context.sensor_traces.board_summaries()[0].selected_trace.len() == 3);
+
+        let mut recovered = BoardFrame {
+            sensor_mask: 0xffff, frame_id: 3, base_time_us: 1_120_000, ..Default::default()
+        };
+        recovered.samples[12].bz_ut = 9000.0;
+        let mut next_fault = recovered.clone();
+        next_fault.frame_id += 1;
+        next_fault.base_time_us += 40_000;
+        next_fault.samples[12].bz_ut = -9000.0;
+        let tasks = update(&mut context, Message::ReceivedStreamFrame(recovered));
+        assert!(tasks.units() > 0);
+        assert!(context.rigid_fit.input_unreliable().is_none());
+        let tasks = update(&mut context, Message::ReceivedStreamFrame(next_fault));
+        assert_eq!(tasks.units(), 0);
+        assert!(context.rigid_fit.input_unreliable().unwrap().contains("18.00 mT"));
+        let events = &context.tracking_fault_events;
+        assert_eq!(events.iter().map(|e| e.action).collect::<Vec<_>>(),
+                   ["latched", "manually reset", "latched"]);
+        assert_eq!(events.iter().map(|e| e.sample_or_frame_us.unwrap()).collect::<Vec<_>>(),
+                   [1_040_000, 1_080_000, 1_160_000]);
+        assert!(events.iter().all(|e| e.unix_ms > 0));
+        assert!(all_diagnostics_text(&context).contains("Tracking fault manually reset"));
+        assert_eq!(context.log_queue.len(), 5);
+        for (i, (frame, expected_z)) in context.log_queue.drain(..)
+            .zip([7100.0, -7100.0, 50.0, 9000.0, -9000.0]).enumerate()
+        {
+            assert_eq!(frame.base_time_us, 1_000_000 + 40_000 * i as u64);
             assert_eq!(frame.samples[12].bz_ut, expected_z);
             write_frame_data(&writer, &frame).await.unwrap();
         }
         writer.lock().await.flush().unwrap();
-        assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 3);
+        assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 5);
         context.file_writer = None;
         drop(writer);
         std::fs::remove_file(path).unwrap();

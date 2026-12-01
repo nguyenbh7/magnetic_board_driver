@@ -117,7 +117,12 @@ impl<Message> canvas::Program<Message> for RigidXyzPlot {
                     _ => point.dz_mm,
                 };
                 let p = Point::new(to_x(point.time_s), to_y(y));
-                if index == 0 { builder.move_to(p); } else { builder.line_to(p); }
+                if index == 0 || point.break_before {
+                    builder.move_to(p);
+                    frame.fill(&canvas::Path::circle(p, 2.5), *color);
+                } else {
+                    builder.line_to(p);
+                }
             }
             frame.stroke(
                 &builder.build(),

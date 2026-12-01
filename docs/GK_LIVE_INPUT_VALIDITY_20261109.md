@@ -42,10 +42,9 @@ At the first critical event, the active rigid fitter:
    rigid fitter jobs through a generation change. Any delayed completion,
    even with a matching generation while the latch is set, is discarded.
    No subsequent pose job is dispatched while the latch is active.
-3. Clears the **current pose**, relative-zero pose, and active
-   predicted-HDMM-value readout. Previously accepted displacement,
-   rotation, and projected-HDMM curves are **retained only as frozen
-   PRE-FAULT history**, with explicit warning labels.
+3. Clears the **current pose** and active predicted-HDMM readout.
+   The existing reference and pre-fault motion curves are kept.
+   While suspended, the charts show frozen pre-fault history.
 4. Suspends independent fitting too; switching the fitting model cannot
    bypass the latch. An ongoing new calibration background/reference
    capture is aborted if a critical event occurs.
@@ -54,12 +53,21 @@ At the first critical event, the active rigid fitter:
    automatically unwrapped, clipped, masked, corrected, or modified** by
    the gate. The source file in Offline Replay remains read-only.
 
-The latch remains active after the raw field settles, after changing the
-dashboard/tracking model, and after stopping the stream. A quiet
-post-event value **cannot establish which digital field branch is
-physical**. The user must correct/inspect the setup and **start a new
-live acquisition** (or **Restart** an offline replay) to rearm. An unsafe
-new frame triggers the latch again. Replay pause/resume does not rearm.
+The latch remains active when the field settles, when the operator switches
+tracking models, and when replay is paused. After reviewing the suspected
+step, choose **Reset Tracking Fault** beside the fault banner. This is an
+explicit acknowledgment. Each affected chip takes its next valid sample
+as a fresh step-detection baseline. A subsequent qualifying step latches
+again. Fitting waits for fresh frames and resumes against the original
+displacement reference. The charts leave a gap between the last valid
+pre-fault fit and the first valid post-reset fit. Raw recording, acquisition
+time, and calibration remain in place.
+
+**Copy all diagnostics** includes each latch and manual reset, with host
+Unix time in milliseconds, the fault's device sample timestamp or the
+reset's latest device frame timestamp, and the live/replay frame count.
+Starting a new stream or restarting replay still starts a fresh tracking
+epoch.
 
 The optical HDMM instrument is **not** connected to the app. Its chart
 is only a Hall-rigid-pose prediction at a separately confirmed reflector
@@ -74,7 +82,7 @@ with the predicted HDMM and rigid-motion plots, rather than sitting
 far above those large charts. When a critical raw-input event is latched,
 it displays a prominent red **TRACKING INVALID** heading and a
 wrapping explanation with the exact affected board/sensor/axis and
-instructions to start a new acquisition or restart replay. When no
+a reset button and instructions to review the field. When no
 critical event has been detected, the same location shows a smaller,
 neutral input-QC status.
 
@@ -111,9 +119,8 @@ cargo run -p app --release
 ```
 
 Choose **Offline Replay**, select `GK11062026.bin`, and play through
-the problematic Board 0 interval. Verify the INVALID / UNRELIABLE banner,
-frozen pose/HDMM curves, still-live raw traces, and failure to recover
-a current pose merely by switching tracking modes. Pause, Resume, then
-Restart the file to confirm latch-reset semantics. Do not claim the
+the problematic Board 0 interval. Verify the fault banner, frozen motion curves and advancing raw traces.
+After reviewing the step, use Reset Tracking Fault. Confirm the old zero,
+a gap in the motion plots, and both events in Copy all diagnostics. Do not claim the
 entire acquisition has usable 6-DOF positions without a matching
 independently verified CT/Hall calibration profile.

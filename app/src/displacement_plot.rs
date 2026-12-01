@@ -212,8 +212,9 @@ impl<Message> canvas::Program<Message> for DisplacementPlot {
         for (index, point) in self.points.iter().enumerate() {
             let p = Point::new(map_x(point.time_s), map_y(point.displacement_mm));
 
-            if index == 0 {
+            if index == 0 || point.break_before {
                 builder.move_to(p);
+                frame.fill(&canvas::Path::circle(p, 2.5), line_color);
             } else {
                 builder.line_to(p);
             }

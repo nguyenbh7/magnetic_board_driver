@@ -255,6 +255,7 @@ impl RigidFitJob {
 #[derive(Debug, Clone)]
 pub struct RigidXyzPoint {
     pub time_s: f64,
+    pub break_before: bool,
     pub dx_mm: f64,
     pub dy_mm: f64,
     pub dz_mm: f64,
@@ -306,6 +307,7 @@ pub struct RigidLiveFit {
     rejected: u64,
     result: Option<RigidFitResult>,
     zero_pose: Option<[f64; 6]>,
+    break_before_next_pose: bool,
     /// Previous accepted pose is only a seed, not a new registration.
     reacquisition_seed: Option<[f64;6]>,
     /// Manually CT-confirmed HDMM reflective sticker position in LPS mm.
@@ -416,11 +418,21 @@ impl RigidLiveFit {
         self.busy = false;
         self.last_dispatched_us = None;
         self.result = None;
-        self.zero_pose = None;
+        self.break_before_next_pose = true;
         self.reacquisition_seed = None;
-        self.status = format!(
-            "INPUT UNRELIABLE — RIGID FIT SUSPENDED: {reason}. Earlier plots are frozen PRE-WARNING history ONLY. Start a NEW acquisition after correcting the setup; a quiet trace does not prove a recovered sensor branch."
-        );
+        self.status = format!("INPUT UNRELIABLE — RIGID FIT SUSPENDED: {reason}");
+    }
+
+    /// Drop pre-reset synchronization buffers while retaining the original
+    /// reference, time origin, and recorded motion.
+    pub fn acknowledge_input_fault(&mut self) -> bool {
+        if self.input_unreliable.take().is_none() { return false; }
+        self.generation = self.generation.wrapping_add(1);
+        self.frames.iter_mut().for_each(VecDeque::clear);
+        self.last_dispatched_us = None;
+        self.busy = false;
+        self.status = "Fault acknowledged; waiting for fresh synchronized frames".into();
+        true
     }
 
     /// Explicitly start a fresh recorded/live epoch. Switching calibration
@@ -437,7 +449,7 @@ impl RigidLiveFit {
 
     pub fn reset_stream(&mut self) {
         self.status = if let Some(reason) = &self.input_unreliable {
-            format!("INPUT UNRELIABLE — RIGID FIT SUSPENDED: {reason}. Restart acquisition only after reviewing field range and reference.")
+            format!("INPUT UNRELIABLE — RIGID FIT SUSPENDED: {reason}. Review field range and reference before acknowledging the fault.")
         } else if !self.enabled {
             "Rigid fitting disabled".into()
         } else if self.profile.as_ref().is_some_and(|p| p.name.starts_with("A1 "))
@@ -453,6 +465,7 @@ impl RigidLiveFit {
         self.last_dispatched_us = None;
         self.first_time_us = None;
         self.zero_pose = None;
+        self.break_before_next_pose = false;
         self.reacquisition_seed=None;
         self.result = None;
         self.hdmm_history.clear();
@@ -529,6 +542,7 @@ impl RigidLiveFit {
         if self.input_unreliable.is_some() { return; }
         if let Some(result) = &self.result {
             self.zero_pose = Some(result.pose);
+            self.break_before_next_pose = false;
             self.first_time_us = self.last_dispatched_us;
             self.displacement.clear();
             self.xyz.clear();
@@ -737,20 +751,22 @@ impl RigidLiveFit {
         let trace = relative[0][0] + relative[1][1] + relative[2][2];
         let angle_deg = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos() * RAD_TO_DEG;
         let time_s = completion.time_us.saturating_sub(initial_time) as f64 / 1_000_000.0;
-        self.displacement.push_back(DisplacementPoint {time_s, displacement_mm: translation_norm});
+        let break_before = std::mem::take(&mut self.break_before_next_pose);
+        self.displacement.push_back(DisplacementPoint {time_s, break_before, displacement_mm: translation_norm});
         self.xyz.push_back(RigidXyzPoint {
             time_s,
+            break_before,
             dx_mm: translation[0],
             dy_mm: translation[1],
             dz_mm: translation[2],
         });
-        self.rotation.push_back(DisplacementPoint {time_s, displacement_mm: angle_deg});
+        self.rotation.push_back(DisplacementPoint {time_s, break_before, displacement_mm: angle_deg});
         if let Some(point)=self.hdmm_target_world {
             let now=rigid_point_at_pose(profile,result.pose,point);
             let initial=rigid_point_at_pose(profile,zero,point);
             let delta=sub(now,initial);
             self.hdmm_history.push_back(DisplacementPoint {
-                time_s,displacement_mm:dot(delta,delta).sqrt(),
+                time_s, break_before, displacement_mm:dot(delta,delta).sqrt(),
             });
             while self.hdmm_history.len()>HISTORY_LEN {self.hdmm_history.pop_front();}
         }
@@ -3493,10 +3509,10 @@ mod tests {
         rigid.result = Some(reference_result.clone());
         rigid.zero_pose = Some([0.0; 6]);
         rigid.xyz.push_back(RigidXyzPoint {
-            time_s: 1.0, dx_mm: 1.0, dy_mm: 0.0, dz_mm: 0.0,
+            time_s: 1.0, break_before: false, dx_mm: 1.0, dy_mm: 0.0, dz_mm: 0.0,
         });
         rigid.hdmm_history.push_back(DisplacementPoint {
-            time_s: 1.0, displacement_mm: 1.0,
+            time_s: 1.0, break_before: false, displacement_mm: 1.0,
         });
         rigid.block_unreliable_input(
             "raw Board 0 sensor 12 Bz sudden 10.0 mT step".into()
@@ -3505,7 +3521,7 @@ mod tests {
         assert!(rigid.input_unreliable().unwrap().contains("sensor 12"));
         assert!(rigid.summary().input_unreliable.is_some());
         assert!(rigid.summary().result.is_none());
-        assert!(!rigid.summary().zero_ready);
+        assert!(rigid.summary().zero_ready);
         assert!(rigid.summary().hdmm_current_mm.is_none());
         assert_eq!(rigid.summary().xyz_history.len(), 1);
         assert_eq!(rigid.summary().hdmm_history.len(), 1);
@@ -3530,6 +3546,40 @@ mod tests {
         assert!(rigid.status.contains("INPUT UNRELIABLE"));
         rigid.reset_input_guard_for_new_acquisition();
         assert!(rigid.input_unreliable().is_none());
+    }
+
+    #[test]
+    fn acknowledge_fault_preserves_rigid_zero_and_inserts_a_gap() {
+        let mut rigid = RigidLiveFit::default();
+        let mut profile = RigidProfile::a1_reference().unwrap();
+        profile.coordinate_frame = Some("DICOM_LPS_mm".into());
+        rigid.set_experimental_gk_profile(profile, Some([[[0.0; 3]; 16]; 3]));
+        rigid.set_hdmm_target_lps([1., 2., 3.]).unwrap();
+        let completion = |generation, time_us, x| RigidFitCompletion {
+            generation, time_us, elapsed_ms: 1.,
+            result: Some(RigidFitResult { pose: [x, 0., 0., 0., 0., 0.], rmse_mt: 0.001, sensor_count: 48 }),
+        };
+        let before = rigid.generation;
+        rigid.apply_completion(completion(before, 1_000_000, 2.));
+        rigid.apply_completion(completion(before, 1_100_000, 3.));
+        rigid.block_unreliable_input("test step".into());
+        assert!(rigid.acknowledge_input_fault());
+        assert!(!rigid.acknowledge_input_fault());
+        assert_eq!(rigid.zero_pose.unwrap()[0], 2.);
+        assert_eq!(rigid.first_time_us, Some(1_000_000));
+        assert!(rigid.frames.iter().all(VecDeque::is_empty));
+        rigid.apply_completion(completion(before, 1_500_000, 20.));
+        assert!(rigid.result.is_none());
+        rigid.apply_completion(completion(rigid.generation, 2_000_000, 5.));
+        let xyz = rigid.xyz.back().unwrap();
+        assert!(xyz.break_before);
+        assert_eq!(rigid.xyz.len(), 3);
+        assert_eq!(xyz.time_s, 1.);
+        assert_eq!(xyz.dx_mm, 3.);
+        assert!(rigid.rotation.back().unwrap().break_before);
+        assert!(rigid.displacement.back().unwrap().break_before);
+        assert!(rigid.hdmm_history.back().unwrap().break_before);
+        assert_eq!(rigid.summary().hdmm_current_mm, Some(3.));
     }
 
     #[test]

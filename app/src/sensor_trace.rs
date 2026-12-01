@@ -12,6 +12,7 @@ pub struct SuddenRawStep {
     pub sensor: u8,
     pub axis: usize,
     pub delta_mt: f64,
+    pub time_us: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,16 +26,17 @@ struct BoardSensorTraceState {
     selected_sensor_index: Option<u8>,
     traces: BTreeMap<u8, SensorTraceHistory>,
     invalid_samples: u64,
-    /// Session-latched raw discontinuity warning, cleared only for a new
-    /// acquisition. This is NOT proof of sensor overflow.
+    /// Raw-step evidence is latched until acknowledged or a new acquisition.
     sudden_jump_count: u64,
-    last_sudden_jump: Option<(u8, usize, f64)>,
+    last_sudden_jump: Option<SuddenRawStep>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SensorTraceHistory {
     start_time_us: Option<u64>,
     points: VecDeque<SensorTracePoint>,
+    step_observed: bool,
+    step_baseline_needed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +74,17 @@ impl SensorTraceState {
             board.invalid_samples=0;
             board.sudden_jump_count=0;
             board.last_sudden_jump=None;
+        }
+    }
+
+    /// Rebase the detectors that saw a step, keeping every displayed raw
+    /// sample, timestamp and advisory peak.
+    pub fn acknowledge_raw_steps(&mut self) {
+        for board in self.boards.values_mut() {
+            board.last_sudden_jump = None;
+            for history in board.traces.values_mut() {
+                history.step_baseline_needed |= std::mem::take(&mut history.step_observed);
+            }
         }
     }
 
@@ -130,8 +143,11 @@ impl SensorTraceState {
         // Analyze ONLY temporally adjacent raw samples for the same chip.
         // A >8mT step is a readout-discontinuity alert, not an automatic
         // correction/unwrap or a universal digital-period threshold.
-        let sudden_jump = history.points.back()
-            .and_then(|previous| sudden_component_step(previous, &point));
+        let sudden_jump = if std::mem::take(&mut history.step_baseline_needed) {
+            None
+        } else {
+            history.points.back().and_then(|previous| sudden_component_step(previous, &point))
+        };
         history.points.push_back(point);
 
         while history.points.len() > MAX_TRACE_POINTS {
@@ -139,17 +155,18 @@ impl SensorTraceState {
         }
         if let Some((axis, magnitude)) = sudden_jump {
             board.sudden_jump_count = board.sudden_jump_count.saturating_add(1);
-            board.last_sudden_jump = Some((sensor_index, axis, magnitude));
+            history.step_observed = true;
+            board.last_sudden_jump.get_or_insert(SuddenRawStep {
+                board_id: field.board_id, sensor: sensor_index, axis, delta_mt: magnitude, time_us: field.time,
+            });
         }
     }
 
     /// Only detected raw steps enter the guard, independently of advisory
     /// settings and the chip selected for plotting.
     pub fn latched_raw_step(&self) -> Option<SuddenRawStep> {
-        self.boards.iter().find_map(|(&board_id, board)| {
-            let (sensor, axis, delta_mt) = board.last_sudden_jump?;
-            Some(SuddenRawStep { board_id, sensor, axis, delta_mt })
-        })
+        self.boards.values().filter_map(|board| board.last_sudden_jump)
+            .min_by_key(|step| step.time_us)
     }
 
     pub fn select_sensor(&mut self, board_id: u16, sensor_index: u8) {

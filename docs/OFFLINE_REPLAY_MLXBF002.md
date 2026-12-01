@@ -74,7 +74,10 @@ A same-chip component step **greater than 8 mT in 0.25 s or less** latches
 **SUSPECTED DIGITAL WRAPAROUND**. Rigid and independent fits and the live
 HDMM prediction are suspended. Prior motion plots are frozen. Raw traces
 and read-only playback continue. Pause and resume preserve the fault.
-**Restart** clears the guard and returns to the start of the recording.
+After reviewing the step, choose **Reset Tracking Fault** to resume fitting
+at the current playback position. The original reference is preserved and
+the motion curves leave a gap. **Restart** still begins a new replay at
+the start of the recording.
 See [the raw-input validity guide](GK_LIVE_INPUT_VALIDITY_20261109.md).
 
 ---

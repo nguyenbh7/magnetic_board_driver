@@ -36,6 +36,7 @@ pub struct BoardLiveFitState {
     frame_period_history_us: VecDeque<u64>,
     latest_frame_span_us: Option<u64>,
     displacement_history: VecDeque<DisplacementPoint>,
+    break_before_next_pose: bool,
 
     magnet_preset: MagnetPreset,
     gk_magnet: Option<(MagnetDimensions, f64)>,
@@ -65,6 +66,7 @@ impl Default for BoardLiveFitState {
             frame_period_history_us: VecDeque::new(),
             latest_frame_span_us: None,
             displacement_history: VecDeque::new(),
+            break_before_next_pose: false,
 
             magnet_preset: MagnetPreset::ThickD54N52,
             gk_magnet: None,
@@ -138,6 +140,7 @@ impl FitJob {
 #[derive(Debug, Clone)]
 pub struct DisplacementPoint {
     pub time_s: f64,
+    pub break_before: bool,
     pub displacement_mm: f64,
 }
 
@@ -257,6 +260,22 @@ impl BoardLiveFits {
 
     pub fn fit_enabled(&self) -> bool { self.fit_enabled }
 
+    pub fn suspend_for_input_fault(&mut self) {
+        self.fit_enabled = false;
+        for board in self.boards.values_mut() {
+            board.discard_pending_frame();
+            board.result = None;
+            board.break_before_next_pose = true;
+        }
+    }
+
+    pub fn resume_after_input_fault(&mut self, enabled: bool) {
+        self.fit_enabled = enabled;
+        for board in self.boards.values_mut() {
+            board.discard_pending_frame();
+        }
+    }
+
     pub fn set_fit_enabled(&mut self, enabled: bool) {
         if self.fit_enabled == enabled { return; }
         self.fit_enabled = enabled;
@@ -269,6 +288,7 @@ impl BoardLiveFits {
             board.start_time_us = None;
             board.last_fit_time_us = None;
             board.displacement_history.clear();
+            board.break_before_next_pose = false;
         }
     }
 
@@ -468,6 +488,13 @@ fn background_from_snapshot(fields: &[[f64; 3]; 16]) -> BTreeMap<u8, [f64; 3]> {
 }
 
 impl BoardLiveFitState {
+    fn discard_pending_frame(&mut self) {
+        self.fit_generation = self.fit_generation.wrapping_add(1);
+        self.fit_in_progress = false;
+        self.current_frame = BoardFrameAccumulator::default();
+        self.latest_raw_samples.clear();
+    }
+
     fn set_gk_magnet(&mut self, magnet: Option<(MagnetDimensions, f64)>) {
         if self.gk_magnet == magnet { return; }
         self.gk_magnet = magnet;
@@ -603,6 +630,7 @@ impl BoardLiveFitState {
 
         self.displacement_history.push_back(DisplacementPoint {
             time_s,
+            break_before: std::mem::take(&mut self.break_before_next_pose),
             displacement_mm,
         });
 
@@ -620,6 +648,7 @@ impl BoardLiveFitState {
 
     fn reset_displacement(&mut self) {
         self.displacement_history.clear();
+        self.break_before_next_pose = false;
 
         if let Some(result) = &self.result {
             self.origin = Some(result.position);
@@ -628,6 +657,7 @@ impl BoardLiveFitState {
             if self.last_fit_time_us.is_some() {
                 self.displacement_history.push_back(DisplacementPoint {
                     time_s: 0.0,
+                    break_before: false,
                     displacement_mm: 0.0,
                 });
             }
@@ -1098,6 +1128,40 @@ fn determinant_3x3(a: [[f64; 3]; 3]) -> f64 {
 #[cfg(test)]
 mod ui_background_tests {
     use super::*;
+
+    #[test]
+    fn independent_fault_resume_keeps_reference_calibration_and_plot_gap() {
+        let mut live = BoardLiveFits::default();
+        live.set_presence(BoardPresence { board_mask: 1, sensor_masks: [0xffff, 0, 0] });
+        live.set_fit_enabled(true);
+        let completion = |generation, time_us, x| FitCompletion {
+            board_id: 0, generation, frame_mid_time_us: time_us, duration_ms: 1.,
+            result: Some(FitResult {
+                position: (x, 0., 0.), residual_rms: 0.01, objective_score: 0.01, n_sensors: 16,
+                moment: (0., 0., 1.), moment_norm: 1.,
+            }),
+        };
+        let board = live.boards.get_mut(&0).unwrap();
+        let old = board.fit_generation;
+        board.calibrated_moment_norm = Some(2.);
+        live.apply_fit_completion(completion(old, 1_000_000, 3.));
+        live.apply_fit_completion(completion(old, 1_100_000, 4.));
+        live.suspend_for_input_fault();
+        assert!(!live.fit_enabled());
+        assert!(live.board_summaries()[0].result.is_none());
+        live.resume_after_input_fault(true);
+        live.apply_fit_completion(completion(old, 1_200_000, 50.));
+        let board = &live.boards[&0];
+        assert!(board.result.is_none());
+        assert_eq!(board.calibrated_moment_norm, Some(2.));
+        assert!(board.current_frame.fields.is_empty());
+        live.apply_fit_completion(completion(board.fit_generation, 2_000_000, 6.));
+        let summary = &live.board_summaries()[0];
+        assert_eq!(summary.displacement_history.len(), 3);
+        let last = summary.displacement_history.last().unwrap();
+        assert!(last.break_before);
+        assert_eq!((last.time_s, last.displacement_mm), (1., 3.));
+    }
 
     #[test]
     fn gk_dimensions_and_strengths_follow_firmware_receiver_order_after_restart() {
