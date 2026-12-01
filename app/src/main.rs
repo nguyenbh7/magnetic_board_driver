@@ -489,14 +489,8 @@ fn live_hall_range_status(context: &Context) -> String {
     let provenance = range.provenance;
     let mut worst: Option<(f64, u16, u8, usize, f64)> = None;
     let mut invalid = 0u64;
-    let mut jump_count = 0u64;
-    let mut last_jump: Option<(u16, u8, usize, f64)> = None;
     for board in context.sensor_traces.board_summaries() {
         invalid += board.invalid_samples;
-        jump_count = jump_count.saturating_add(board.sudden_jump_count);
-        if let Some((sensor, axis, magnitude)) = board.last_sudden_jump {
-            last_jump = Some((board.board_id, sensor, axis, magnitude));
-        }
         for (axis, peak) in board.latest_axis_peaks_mt.iter().enumerate() {
             if let Some((sensor, magnitude)) = peak {
                 let fraction = magnitude / advisory_limits[axis];
@@ -510,60 +504,42 @@ fn live_hall_range_status(context: &Context) -> String {
         "Digital X/Y/Z +/-{:.2}/{:.2}/{:.2} mT; advisory X/Y/Z +/-{:.2}/{:.2}/{:.2} mT (25mT analog guard until option code verified; {provenance})",
         limits[0], limits[1], limits[2],
         advisory_limits[0], advisory_limits[1], advisory_limits[2]);
-    let jump_warning = if let Some((board, sensor, axis, magnitude)) = last_jump {
-        format!(
-            "RAW STEP WARNING: {jump_count} >8mT sudden step(s) this stream; "
-        ) + &format!(
-            "most recent board{board} sensor{sensor} {} {:.2}mT. ",
-            ["Bx","By","Bz"][axis], magnitude
-        )
-    } else {
-        String::new()
-    };
     match worst {
         Some((ratio, board, sensor, axis, measured)) => {
             let axis_name = ["Bx", "By", "Bz"][axis];
-            let action = if ratio >= 0.80 || jump_count > 0 {
-                "BACK OFF MAGNET / REVIEW DATA - range or raw step warning"
+            let action = if ratio >= 0.80 {
+                "RANGE ADVISORY (80%) — BACK OFF MAGNET"
             } else if ratio >= 0.65 {
-                "CAUTION - approaching readout range"
+                "RANGE CAUTION (65%) — approaching advisory limit"
             } else {
-                "Below early warning margin (NOT proof against wrapping)"
+                "Below advisory warning thresholds"
             };
             format!(
-                "{action} | {jump_warning}raw board{board} sensor{sensor} {axis_name} latest |B|={measured:.3} mT / advisory {:.3} mT ({:.0}%) | {source}{}",
+                "{action} | raw board{board} sensor{sensor} {axis_name} latest |B|={measured:.3} mT / advisory {:.3} mT ({:.0}%) | {source}{}",
                 advisory_limits[axis], ratio * 100.,
                 if invalid > 0 { " | INVALID OR MISSING TRACE SAMPLES" } else { "" }
             )
         }
-        None => format!("Hall range: awaiting all-sensor trace samples. {jump_warning}{source}"),
+        None => format!("Hall range: awaiting all-sensor trace samples. {source}"),
     }
 }
 
-/// Conservative fail-closed screen applied after ALL raw sensors in each
-/// board frame have been updated, before any new 6-DOF job is dispatched.
-/// The 80% limit is *advisory*, not proof of hardware saturation. Jump events
-/// are independent of magnitude and remain latched for the recording.
+/// Only a detected raw discontinuity can latch this input guard.
 fn critical_rigid_input_reason(context: &Context) -> Option<String> {
-    let limits = live_hall_range_model(context);
-    let issue = context.sensor_traces.critical_input(limits.advisory_mt, 0.80)?;
-    Some(match issue {
-        sensor_trace::CriticalRawInput::SuddenStep {
-            board_id, sensor, axis, delta_mt,
-        } => format!(
-            "raw Board {board_id} sensor {sensor} {} sudden {delta_mt:.2} mT step (>8 mT, 0.25 s); digital wrapping POSSIBLE, NOT PROVEN",
-            ["Bx", "By", "Bz"][axis],
-        ),
-        sensor_trace::CriticalRawInput::AdvisoryRange {
-            board_id, sensor, axis, magnitude_mt, advisory_limit_mt,
-        } => format!(
-            "raw Board {board_id} sensor {sensor} {} |B|={magnitude_mt:.3} mT reaches {:.0}% of {advisory_limit_mt:.3} mT advisory limit ({}); overrange POSSIBLE, NOT PROVEN",
-            ["Bx", "By", "Bz"][axis],
-            magnitude_mt / advisory_limit_mt * 100.0,
-            limits.provenance,
-        ),
-    })
+    let sensor_trace::SuddenRawStep { board_id, sensor, axis, delta_mt } =
+        context.sensor_traces.latched_raw_step()?;
+    Some(format!(
+        "raw Board {board_id} sensor {sensor} {} sudden {delta_mt:.2} mT step (>8 mT within 0.25 s)",
+        ["Bx", "By", "Bz"][axis],
+    ))
 }
+
+fn raw_input_fault_status(reason: &str) -> String {
+    format!(
+        "SUSPECTED DIGITAL WRAPAROUND — {reason}. Rigid pose, HDMM prediction and independent fits suspended. Prior motion plots are frozen. Raw traces and acquisition continue. Start a new acquisition or restart offline replay after review."
+    )
+}
+
 fn board_presence_text(presence: &BoardPresence) -> String {
     let mut lines = Vec::new();
 
@@ -1149,7 +1125,7 @@ fn ingest_board_frame(
             context.rigid_fit.block_unreliable_input(reason.clone());
             context.live_fits.set_fit_enabled(false);
             // Any in-progress GK calibration capture is also compromised.
-            // Do not let range-crossed data become a new calibration reference.
+            // Do not let discontinuous data become a new calibration reference.
             if context.gk_calibration.capturing.take().is_some() {
                 context.gk_calibration.status = format!(
                     "CALIBRATION CAPTURE ABORTED: unreliable Hall input ({reason})"
@@ -3007,14 +2983,14 @@ fn view(context: &Context) -> Element<'_, Message> {
             )),
             text(board_presence_text(&context.board_presence)),
             text(context.rigid_fit.input_unreliable()
-                .map(|reason| format!("RIGID POSE INVALID — {reason}; historical plots frozen; restart acquisition after correction."))
-                .unwrap_or_else(|| "Rigid input QC: no latched critical range/step fault; not validated absolute accuracy.".into()))
+                .map(raw_input_fault_status)
+                .unwrap_or_else(|| "Input QC: no raw-step fault latched.".into()))
                 .width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             text(live_hall_range_status(context))
                 .width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            text("Range warning scans latest Bx/By/Bz of ALL sensors; BACK OFF at 80%, caution at 65% of the lower of digital range and conservative 25mT analog guard. A sudden >8mT step also latches a review warning for this stream. Values may already be aliased. Stop streaming before changing settings."),
+            text("Range advisories use the latest X/Y/Z from every sensor. Caution starts at 65%; back off at 80%. The guides estimate headroom. A separate raw-step fault can suspend motion tracking."),
             button("Copy all diagnostics").on_press(Message::CopyAllDiagnostics),
         ]
         .spacing(10),
@@ -3423,11 +3399,9 @@ fn view(context: &Context) -> Element<'_, Message> {
         } else {
             iced::Color::from_rgb8(70, 90, 110)
         };
-        let input_qc_banner = rigid.input_unreliable.as_ref()
-            .map(|reason| format!(
-                "INVALID / UNRELIABLE 6-DOF TRACKING — {reason}. All pose/HDMM updates stopped. Prior curves are FROZEN pre-warning history, not valid current motion. Correct conditions and start a NEW acquisition or restart offline replay; do not just switch fits."
-            ))
-            .unwrap_or_else(|| "INPUT QC: no critical all-sensor range/step fault latched this acquisition (NOT proof of sensor accuracy).".to_string());
+        let input_qc_banner = rigid.input_unreliable.as_deref()
+            .map(raw_input_fault_status)
+            .unwrap_or_else(|| "Input QC: no raw-step fault latched.".into());
         let input_qc_color = if rigid.input_unreliable.is_some() {
             iced::Color::from_rgb8(190, 25, 25)
         } else {
@@ -3498,7 +3472,7 @@ fn view(context: &Context) -> Element<'_, Message> {
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             hdmm_prediction_plot(rigid.hdmm_history),
             text(if rigid.input_unreliable.is_some() {
-                "FROZEN PRE-WARNING RIGID MOTION — NOT CURRENT TRACKING"
+                "FROZEN PRE-FAULT RIGID MOTION — NOT CURRENT TRACKING"
             } else {
                 "Additional rigid-motion diagnostics (experimental)"
             }),
@@ -3512,7 +3486,7 @@ fn view(context: &Context) -> Element<'_, Message> {
             container(
                 column![
                     text(if rigid.input_unreliable.is_some() {
-                        "TRACKING INVALID — RIGID POSE AND HDMM PREDICTION SUSPENDED"
+                        "TRACKING INVALID — RAW-STEP FAULT"
                     } else {
                         "Rigid-body input validity"
                     })
@@ -3631,11 +3605,13 @@ fn view(context: &Context) -> Element<'_, Message> {
 
         let mut live_fit_content = column![
             text("Independent magnet tracking — one fitted magnet per board"),
-            text(if rigid.input_unreliable.is_some() {
-                "INVALID RAW INPUT — independent fitting also suspended; any older independent poses are historical ONLY. Start a fresh acquisition after correction."
-            } else {
-                "Works immediately from raw Hall fields; background subtraction is optional. These are not a joint rigid 6-DOF estimate."
-            }).color(if rigid.input_unreliable.is_some() {
+            text(live_hall_range_status(context))
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            text(rigid.input_unreliable.as_deref().map(raw_input_fault_status)
+                .unwrap_or_else(|| "One fit per board from raw Hall fields. Background subtraction is optional.".into()))
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph).color(if rigid.input_unreliable.is_some() {
                 iced::Color::from_rgb8(190, 25, 25)
             } else {
                 iced::Color::from_rgb8(70, 90, 110)
@@ -3799,9 +3775,16 @@ fn view(context: &Context) -> Element<'_, Message> {
             text(live_hall_trace_limit_caption(context))
                 .size(12)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            text("Both dashboards use the SAME axis-specific all-48-sensor input warning and dotted nominal limits. These are digital-range advisories, not verified analog saturation detection."),
+            text("The warning scans every sensor. Dotted guides show advisory range; advisory crossings leave tracking enabled."),
         ]
         .spacing(12);
+
+        if let Some(reason) = context.rigid_fit.input_unreliable() {
+            trace_content = trace_content.push(text(raw_input_fault_status(reason))
+                .color(iced::Color::from_rgb8(190, 25, 25))
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        }
 
         if summaries.is_empty() {
             trace_content = trace_content
@@ -3864,6 +3847,12 @@ fn view(context: &Context) -> Element<'_, Message> {
                 .padding(10);
 
                 trace_content = trace_content.push(board_card);
+                if summary.sudden_jump_count > 0 {
+                    trace_content = trace_content.push(text(format!(
+                        "Board {board_id}: {} raw step(s) greater than 8 mT this acquisition",
+                        summary.sudden_jump_count,
+                    )));
+                }
             }
         }
 
@@ -4111,31 +4100,7 @@ mod tracking_mode_ui_tests {
         // 7.3mT Z is a 92% warning; X 4.35mT is 89%.
         assert!(status.contains("sensor9 Bz"));
         assert!(status.contains("7.300 mT"));
-    }
-
-    #[test]
-    fn sudden_raw_step_latches_back_off_even_after_latest_value_returns() {
-        let mut context = Context::default();
-        context.sensor_traces.set_presence(BoardPresence {
-            board_mask: 1, sensor_masks: [0xffff,0,0],
-        });
-        let mut before = BoardFrame::default();
-        before.board_id=0;
-        before.sensor_mask=0xffff;
-        before.base_time_us=1_000_000;
-        before.samples[4].bx_ut=4850.0;
-        let mut after = before.clone();
-        after.base_time_us=1_030_000;
-        after.frame_id=1;
-        after.samples[4].bx_ut=-4850.0;
-        let _=update(&mut context, Message::ReceivedStreamFrame(before));
-        let _=update(&mut context, Message::ReceivedStreamFrame(after));
-        let summaries=context.sensor_traces.board_summaries();
-        assert!(summaries[0].sudden_jump_count>0);
-        assert!(live_hall_range_status(&context).contains("RAW STEP WARNING"));
-        assert!(live_hall_range_status(&context).contains("BACK OFF MAGNET"));
-        context.sensor_traces.reset_histories();
-        assert!(!live_hall_range_status(&context).contains("RAW STEP WARNING"));
+        assert!(context.rigid_fit.input_unreliable().is_none());
     }
 
     #[test]
@@ -4320,6 +4285,12 @@ mod tracking_mode_ui_tests {
                 sample.by_ut = 500.0;
                 sample.bz_ut = 7_300.0;
             }
+            if microsecond == 1_050_000 {
+                for sample in &mut frame.samples {
+                    sample.bx_ut = 100.0;
+                    sample.bz_ut = 200.0;
+                }
+            }
             let packed = postcard::to_stdvec(&frame).unwrap();
             bytes.extend_from_slice(&(packed.len() as u32).to_le_bytes());
             bytes.extend_from_slice(&packed);
@@ -4350,7 +4321,11 @@ mod tracking_mode_ui_tests {
         assert_eq!(boards[0].selected_trace.len(), 1);
         assert!((boards[0].selected_trace[0].bx_mt - 4.8).abs() < 1e-6);
         assert!(live_hall_range_status(&context).contains("BACK OFF MAGNET"));
-        assert!(context.rigid_fit.input_unreliable().is_some());
+        assert!(context.rigid_fit.input_unreliable().is_none());
+        let settling_frame = original_frames.last().unwrap().clone();
+        let _ = ingest_board_frame(&mut context, settling_frame, true);
+        assert!(live_hall_range_status(&context).contains("Below advisory warning thresholds"));
+        assert!(context.rigid_fit.input_unreliable().is_none());
         assert!(context.rigid_fit.summary().hdmm_current_mm.is_none());
 
         // A stray firmware message must NOT be blended with recorded fields.
@@ -4385,45 +4360,105 @@ mod tracking_mode_ui_tests {
     }
 
     #[test]
-    fn critical_raw_range_latches_invalid_tracking_but_raw_traces_continue() {
-        let mut context = Context::default();
-        let presence = BoardPresence {
-            board_mask: 1, sensor_masks: [0xffff, 0, 0],
-        };
-        context.board_presence = presence.clone();
-        context.sensor_traces.set_presence(presence);
-        let mut unsafe_frame = BoardFrame::default();
-        unsafe_frame.board_id = 0;
-        unsafe_frame.sensor_mask = 0xffff;
-        unsafe_frame.base_time_us = 1_000_000;
-        for sample in unsafe_frame.samples.iter_mut() {
-            sample.bx_ut = 300.0;
-            sample.by_ut = 0.0;
-            sample.bz_ut = 0.0;
+    fn advisory_crossings_dispatch_both_fit_modes_and_downgrade_on_move_away() {
+        for mode in [TrackingMode::Rigid6Dof, TrackingMode::Independent] {
+            let mut context = Context::default();
+            context.rigid_fit.set_experimental_gk_profile(
+                RigidProfile::a1_reference().unwrap(), Some([[[0.0; 3]; 16]; 3]),
+            );
+            let _ = update(&mut context, Message::ReceivedBoardPresence(BoardPresence {
+                board_mask: 0b111, sensor_masks: [0xffff; 3],
+            }));
+            let mut jobs_while_advisory = 0;
+            for (cycle, z_ut) in [5500.0, 7100.0, 7100.0, 5500.0, 100.0].into_iter().enumerate() {
+                if cycle == 1 {
+                    // The first frame establishes the caution readout without
+                    // leaving an unexecuted independent job in flight.
+                    let _ = update(&mut context, Message::SelectTrackingMode(mode));
+                }
+                let mut jobs = 0;
+                for board_id in 0u16..3 {
+                    let mut frame = BoardFrame {
+                        board_id, sensor_mask: 0xffff, frame_id: cycle as _,
+                        base_time_us: 1_000_000 + 40_000 * cycle as u64 + u64::from(board_id),
+                        ..Default::default()
+                    };
+                    if board_id == 0 {
+                        frame.samples[12].bz_ut = z_ut;
+                    }
+                    jobs += update(&mut context, Message::ReceivedStreamFrame(frame)).units();
+                }
+                let status = live_hall_range_status(&context);
+                assert!(status.contains("UNVERIFIED"));
+                assert!(context.rigid_fit.enabled());
+                assert!(context.rigid_fit.input_unreliable().is_none());
+                assert_eq!(context.live_fits.fit_enabled(),
+                           cycle > 0 && mode == TrackingMode::Independent);
+                assert_eq!(status.contains("RANGE ADVISORY"), matches!(cycle, 1 | 2));
+                assert_eq!(status.contains("RANGE CAUTION"), matches!(cycle, 0 | 3));
+                if matches!(cycle, 1 | 2) {
+                    assert!(status.contains("sensor12 Bz"));
+                    jobs_while_advisory += jobs;
+                }
+            }
+            assert!(jobs_while_advisory > 0, "{mode:?} must dispatch a fit during an advisory");
+            assert!(live_hall_range_status(&context).contains("Below advisory warning thresholds"));
+            let trace = &context.sensor_traces.board_summaries()[0].selected_trace;
+            assert_eq!(trace.len(), 5);
         }
-        // The selected chart is sensor0 but sensor12 is unsafe:
-        // 7.1mT Z exceeds 80% of provisional +/-7.929856mT.
-        unsafe_frame.samples[12].bz_ut = 7100.0;
-        let _ = update(&mut context, Message::ReceivedStreamFrame(unsafe_frame.clone()));
-        let reason = context.rigid_fit.input_unreliable().expect("must latch");
-        assert!(reason.contains("sensor 12 Bz"));
-        assert!(reason.contains("UNVERIFIED"));
-        assert!(!context.live_fits.fit_enabled());
-        assert!(context.rigid_fit.summary().result.is_none());
-        assert!(context.rigid_fit.summary().hdmm_current_mm.is_none());
-        assert!(context.sensor_traces.board_summaries()[0].selected_trace.len() > 0);
+    }
 
-        // Subsequent quiet frames keep raw evidence, but do not silently
-        // re-enable a potentially aliased channel or any fitting model.
-        let mut quiet = unsafe_frame.clone();
-        quiet.base_time_us += 100_000;
-        quiet.frame_id += 1;
-        quiet.samples[12].bz_ut = 50.0;
-        let _ = update(&mut context, Message::ReceivedStreamFrame(quiet));
-        assert!(context.rigid_fit.input_unreliable().is_some());
-        assert_eq!(context.received_stream_frames, 2);
+    #[tokio::test]
+    async fn raw_wrap_latches_both_fit_modes_and_keeps_raw_log_frames() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut context = Context::default();
+        let _ = update(&mut context, Message::ReceivedBoardPresence(BoardPresence {
+            board_mask: 1, sensor_masks: [0xffff, 0, 0],
+        }));
+        let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Independent));
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("mlx_wrap_{}_{suffix}.bin", std::process::id()));
+        let writer = Arc::new(Mutex::new(create_new_log(&path).unwrap()));
+        context.file_writer = Some(writer.clone());
+        // Queue behind an in-flight write while testing fit task dispatch.
+        context.log_write_in_progress = true;
+
+        for (i, z_ut) in [7100.0, -7100.0, 50.0].into_iter().enumerate() {
+            let mut frame = BoardFrame {
+                sensor_mask: 0xffff, frame_id: i as _,
+                base_time_us: 1_000_000 + 40_000 * i as u64, ..Default::default()
+            };
+            frame.samples[12].bz_ut = z_ut;
+            let tasks = update(&mut context, Message::ReceivedStreamFrame(frame));
+            if i == 0 {
+                assert!(tasks.units() > 0);
+                assert!(context.rigid_fit.input_unreliable().is_none());
+            } else {
+                assert_eq!(tasks.units(), 0);
+                let reason = context.rigid_fit.input_unreliable().expect("raw step stays latched");
+                assert!(reason.contains("sensor 12 Bz sudden 14.20 mT"));
+                assert!(raw_input_fault_status(reason).contains("SUSPECTED DIGITAL WRAPAROUND"));
+                assert!(context.rigid_fit.summary().hdmm_current_mm.is_none());
+            }
+        }
+        assert!(live_hall_range_status(&context).contains("Below advisory warning thresholds"));
+        assert_eq!(context.sensor_traces.board_summaries()[0].selected_trace.len(), 3);
+        let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Rigid6Dof));
         let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Independent));
         assert!(!context.live_fits.fit_enabled());
+
+        assert_eq!(context.log_queue.len(), 3);
+        for (frame, expected_z) in context.log_queue.drain(..).zip([7100.0, -7100.0, 50.0]) {
+            assert_eq!(frame.samples[12].bz_ut, expected_z);
+            write_frame_data(&writer, &frame).await.unwrap();
+        }
+        writer.lock().await.flush().unwrap();
+        assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 3);
+        context.file_writer = None;
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+
         let _ = update(&mut context, Message::StartFieldStream);
         assert!(context.rigid_fit.input_unreliable().is_none());
         assert!(context.sensor_traces.board_summaries()[0].selected_trace.is_empty());
@@ -4467,7 +4502,8 @@ mod tracking_mode_ui_tests {
         let fault = context.rigid_fit.input_unreliable().expect("jump must latch");
         assert!(fault.contains("sensor 10 Bx"));
         assert!(fault.contains("sudden"));
-        assert!(live_hall_range_status(&context).contains("RAW STEP WARNING"));
+        assert!(raw_input_fault_status(fault).contains("SUSPECTED DIGITAL WRAPAROUND"));
+        assert!(!live_hall_range_status(&context).contains("BACK OFF MAGNET"));
         assert!(context.rigid_fit.summary().result.is_none());
     }
 

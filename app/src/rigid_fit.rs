@@ -380,9 +380,8 @@ impl RigidLiveFit {
         self.input_unreliable.as_deref()
     }
 
-    /// Fail closed on an observed >80%-of-advisory raw component or a
-    /// temporally adjacent >8mT jump. This is a *screen*, not proof that
-    /// the chip saturated. Preserve PRE-event history but remove ALL live
+    /// Fail closed on a temporally adjacent >8 mT raw step. Preserve
+    /// pre-fault history, clear live
     /// pose and HDMM values, and invalidate any in-flight fitter job.
     pub fn block_unreliable_input(&mut self, reason: String) {
         if self.input_unreliable.is_some() { return; }

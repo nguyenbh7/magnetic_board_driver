@@ -1,11 +1,7 @@
 # Gamma Knife live tracking: fail-closed raw-input validity gate
 
-**Status (Nov 9, 2026):** Source implementation committed on
-`feature/live-rigid-body-fit`. New Rust unit/integration tests have been
-added but **not yet executed on the user's Windows checkout**. The user
-previously validated the live layout and observed the November 6 raw Board 0
-discontinuities in offline replay. The new fit gate itself has **not yet**
-been experimentally or GUI validated.
+**Current behavior (Dec 1, 2026):** Range warnings are advisory. Only the
+observed raw-step criterion below can latch this input guard.
 
 ## Why this gate is needed
 
@@ -24,21 +20,17 @@ correct. The new gate prevents a questionable pose being shown as a
 After processing **every observed raw Hall sensor** in a complete
 `BoardFrame`, but *before dispatching* a new six-DOF fit, the app checks:
 
-- **Critical range event:** any observed X/Y/Z component reaches **80% or
-  more** of its axis-specific **advisory** magnitude limit (same limits as
-  the existing red `BACK OFF MAGNET` banner and the signed dotted guides).
-  The conservative fallback when settings are unknown is the unverified
-  gain7/res0 nominal digital half-range: X/Y ±4.9152 mT; Z ±7.929856 mT.
-  Firmware-cached configurations can change the nominal limits; the
-  conservative 25 mT analog guard applies to wider modes. These are NOT
-  verified real per-chip saturation limits.
-- **Sudden step event:** any sensor component changes by **more than 8 mT**
-  within **0.25 seconds** between its adjacent raw samples, as the
-  existing latched `RAW STEP WARNING` logic already reports.
-- A **65%-to-80% caution** alone is *not* an invalidity trigger. A missing
-  or nonfinite sensor sample is still reported as a raw-data warning and
-  subject to existing valid-sensor counts/fit QC; it is not automatically
-  classified as saturation or made into an all-session latch.
+- **Range advisories:** the latest X/Y/Z values across every sensor
+  trigger caution at 65% and a back-off advisory at 80% of the respective
+  limit. Both clear below their thresholds and leave motion tracking
+  enabled. Cached or unverified settings determine the displayed guides.
+  The 25 mT provisional analog guard and nominal digital ranges estimate
+  headroom.
+- **Suspected digital wraparound:** a same-chip component changes by
+  **more than 8 mT** within **0.25 seconds** between adjacent raw samples.
+  This fault alone latches the tracking guard.
+- Missing or nonfinite samples follow the existing valid-sensor counts
+  and fit QC.
 
 At the first critical event, the active rigid fitter:
 
@@ -53,7 +45,7 @@ At the first critical event, the active rigid fitter:
 3. Clears the **current pose**, relative-zero pose, and active
    predicted-HDMM-value readout. Previously accepted displacement,
    rotation, and projected-HDMM curves are **retained only as frozen
-   PRE-WARNING history**, with explicit warning labels.
+   PRE-FAULT history**, with explicit warning labels.
 4. Suspends independent fitting too; switching the fitting model cannot
    bypass the latch. An ongoing new calibration background/reference
    capture is aborted if a critical event occurs.
@@ -86,55 +78,31 @@ instructions to start a new acquisition or restart replay. When no
 critical event has been detected, the same location shows a smaller,
 neutral input-QC status.
 
-The separate **live Hall range/RAW STEP WARNING** above the monitoring
+The separate **live Hall range advisory** above the monitoring
 row remains in place so a magnet-positioning operator can still see
 the immediate sensor back-off warning. The source-derived input-validity
 latch, raw warning thresholds, numerical results, and frozen pre-warning
 trajectory handling were not changed by this purely visual move.
 
-A layout regression checks that the input-validity notice occurs
-**after the rotation plot within the rigid plot column** and is no
-longer in the top-of-page rigid summary. This source change has not
-yet been compiled or visually verified in the desktop GUI.
-
 ---
 
 ## Tests and limits of interpretation
 
-The code contains additional tests that:
-
-- Trigger the latch from a nonselected raw Board 0 sensor at >80% of its
-  provisional Z advisory limit, while verifying that raw traces keep
-  updating and the latch persists when a later frame becomes quiet.
-- Check that a 70%-of-limit **CAUTION** is not latched.
-- Trigger the latch from an isolated **>8 mT** jump well below the
-  wider-range 80% threshold.
-- Verify switching to independent fits cannot bypass invalidity.
-- Ensure existing read-only replay tests see input invalidity and that
-  replay restart clears the latch.
-- Test that delayed fitter completions are ignored, that no current
-  pose/HDMM value is returned, and that stop/reset-stream does not
-  automatically erase the latched warning.
-
-**This is software safety hardening, not absolute measurement validation.**
-Unknown register state and raw values already wrapped into a plausible
-numeric range can evade detection; conversely, conservative unknown-range
-fallback can produce an early/false-positive latch on a legitimate
-wider-range acquisition. Replaying the November 6 file may latch before
-the 65–73 s jump episode if a recorded sensor already exceeds the
-provisional 80% threshold. This is intentional fail-closed behavior and
-must not be presented as proof that saturation occurred at that point.
-For valid physical tracking, verify chip settings, background/calibration,
-CBCT geometry, the optical reflector location, and independent timing.
+Regression tests exercise advisory dispatch and warning clearance in
+both fit modes, even with unverified settings. They also check the
+independent raw-step latch, retained original logging, read-only replay,
+and stale fit-completion rejection. These checks establish application
+behavior. A discontinuity can have causes other than digital wrapping,
+and an already wrapped sample can appear below the advisory limit.
 
 ## Run on Windows
 
 ```powershell
 cd F:\GitHub\magnetic_board_driver
-git pull --ff-only origin feature/live-rigid-body-fit
 
 cargo test -p app raw_input_fault_latches
-cargo test -p app critical_raw_range_latches
+cargo test -p app advisory_crossings_dispatch_both_fit_modes
+cargo test -p app raw_wrap_latches_both_fit_modes
 cargo test -p app caution_does_not_latch
 cargo test -p app offline_replay_is_read_only
 cargo test -p app

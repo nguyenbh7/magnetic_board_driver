@@ -1,5 +1,10 @@
 # Gamma Knife live rigid 6-DOF — sensor range and trace safety (2026-11-07)
 
+**Dec 1 update:** The 65% and 80% range warnings are advisory and clear as
+fields fall below their thresholds. Only the raw-step fault suspends
+tracking. The entries below record the historical behavior. See the
+[current input validity guide](GK_LIVE_INPUT_VALIDITY_20261109.md).
+
 **Implemented on `feature/live-rigid-body-fit`; the user reported an app test pass before the November 9 dotted-guide changes. The new code requires fresh local build/tests and has NOT been exercised against connected MLX90393 boards.**
 These controls are experimental operator aids; they do not certify
 sensor saturation, historical range, or clinical tracking accuracy.
