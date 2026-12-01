@@ -8,19 +8,19 @@ The desktop app groups the instructions, file-selection controls, current/last
 filename, log status, and warnings inside a **Measurement logging** bordered
 panel. Follow the numbered instructions shown at the top of the panel.
 
-1. Select **Select File** and choose a **new** `.bin` filename. The app creates
-   that file with the `MLXBF002` header, and refuses names that already exist.
-2. Click **Start Field Stream** to begin acquiring data. The active sensor
-   board frames are appended to the open log.
-3. Click **Stop Field Stream** if you want to pause. With the log still open,
-   **Start Field Stream** resumes appending to that same file.
-4. Click **Stop logging** to finish the experiment. The app drains queued frames,
-   flushes the output buffer, and closes the log.
-5. For the next experiment, select a **new** filename before starting its stream.
+1. Click **Select File** and choose a new `.bin` filename.
+2. Click **Start Logging** to create the log. Click **Start Field Stream** to
+   begin acquiring data, if the stream is idle.
+3. To pause acquisition and leave the log open, click **Stop Field Stream**.
+   **Start Field Stream** then resumes recording into the open file.
+4. Click **Stop Logging** to finish recording. Incoming frames stop entering
+   the log queue while the writer drains, syncs, and closes the file. Wait for
+   **Log synced and closed** before using the completed file.
+5. Use **Resume Previous Log (append)** to continue a successfully closed log,
+   or select a new filename and click **Start Logging** for a new recording.
 
-**Important:** Starting the field stream with no file selected only displays
-live data; it does not save a new file. **Stop logging does not stop the field
-stream**; stop the stream separately as needed.
+Starting the field stream with logging off displays live data. **Stop Logging**
+leaves streaming active. Use **Stop Field Stream** to stop streaming.
 
 ## Overwrite and loss protection
 
@@ -30,12 +30,16 @@ stream**; stop the stream separately as needed.
 - **Select File** is unavailable while a log is open or draining, and
   the async file dialog's completion handler independently checks that
   state. Two simultaneous selection dialogs are prevented.
-- **Stop logging** is inactive when no log is open or after a stop was
-  requested. Draining the pending queue finishes before an explicit
-  flush and close.
-- Disk-write and flush failures are displayed as errors. Any affected
-  file requires integrity inspection before scientific use.
-- The UI shows the current/last log path and log notices.
+- The logging panel shows the current or last log path, frames written, recent
+  write throughput, and frames pending. During a drain it estimates remaining
+  write time when the measured rate is positive. Final disk sync is additional.
+- **FRAME LOSS** reports new arrivals dropped because the 65,536-frame writer
+  queue was full, arrivals rejected after the writer failed, and missing frames
+  inferred from device frame-ID gaps. The gap count covers each board's
+  observed frame-ID sequence during logging.
+- Encoding, disk-write, and final sync failures raise **RAW LOG ERROR**, report
+  accepted frames whose writes could not be confirmed, and disable append. Keep
+  the affected file for integrity inspection before scientific use.
 
 The native save dialog may also ask for overwrite confirmation. That
 confirmation is *not* the app's security boundary; the atomic exclusive
@@ -55,8 +59,38 @@ Run the logging safety tests from the repository root:
 cargo test -p app logging_safety_tests
 ```
 
-They verify that existing file bytes are never changed and that a new
-recording begins with the correct eight-byte file header.
+These tests cover exclusive creation, draining and appending, and logging while
+the live UI is behind. The `raw_logger::tests` also exercise queue overflow,
+device sequence gaps, and disk-write failure.
+
+Run the synthetic Windows benchmark from the repository root with the release
+executable. The argument is the aggregate three-board rate in frames per second.
+
+```powershell
+& .\target\logger-throughput\release\app.exe log-benchmark 103
+```
+
+The benchmark uses fresh temporary files and a hidden Iced window for the legacy
+writer path. It decodes every generated file and checks exact frame counts,
+arrival order, timestamps, and payload bits. The 103 frames/s default comes
+from approximately 34.28 frames/s per board in the three-board A1 D/E/F capture.
+The paced runs last 10 seconds each at 1×, 2×, and 5×. The final burst submits
+30,000 frames to test stop and drain with a backlog. These are synthetic timings on
+the local Windows filesystem. The legacy window has no live fitting or plotting.
+
+| Input rate | Frames decoded | Peak pending | Pending at Stop | Drain and sync |
+| ---: | ---: | ---: | ---: | ---: |
+| 103 frames/s | 1,030 | 3 | 1 | 2 ms |
+| 206 frames/s | 2,060 | 6 | 2 | 3 ms |
+| 515 frames/s | 5,150 | 9 | 5 | 2 ms |
+| 30,000-frame burst | 30,000 | | 28,592 | 15 ms |
+
+All frames matched the generated inputs. The legacy Iced loop processed 19,157
+frames/s. The same encoder and buffered writes reached 2,399,578 frames/s when
+called directly. This isolates the per-frame Iced task and completion cycle as
+the dominant cost in the synthetic legacy benchmark. The measurements above
+use a local temporary directory. The original rotational-stage backlog had no
+equivalent timing instrumentation.
 
 For a manual GUI smoke test, try selecting an existing disposable test file,
 then a new path; start/stop the stream twice while leaving the new log open;

@@ -2,11 +2,10 @@
 
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::{collections::{BTreeMap, VecDeque}, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use crossterm::event::{self, Event, KeyCode};
 use data_transfer::rpc::{BoardFrameTopic, StopFieldStream};
-use postcard::experimental::max_size::MaxSize;
 use postcard_rpc::host_client::{HostClient, Subscription};
 use postcard_rpc::standard_icd::WireError;
 use ratatui::{text::Text, widgets::Row, Frame};
@@ -18,6 +17,9 @@ use rigid_xyz_plot::rigid_xyz_plot;
 mod sensor_trace;
 mod sensor_trace_plot;
 mod offline_replay;
+mod raw_logger;
+mod logger_benchmark;
+use raw_logger::{LogIngress, RawLogger, create_new_log, reopen_log_for_append};
 use offline_replay::{OfflineRecording, OfflineReplay, ReplaySpeed};
 use sensor_trace::SensorTraceState;
 use sensor_trace_plot::{sensor_trace_plot, TraceRangeGuides};
@@ -41,8 +43,6 @@ use sensor_monitor::MagneticData;
 use sipper::Sender;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch::{self, Receiver};
-use std::io::{BufWriter, Write};
-use std::fs::File;
 
 use crate::sensor_monitor::{SensorSubscription, SensorWatcher};
 use iced::widget::{
@@ -51,7 +51,6 @@ use iced::widget::{
 use iced::{Element, Length, Task};
 use std::fmt::{Display, format};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use data_transfer::{
     self,
     conversions::{MagneticField, MagneticValue, TempValue, nominal_symmetric_mlx_half_ranges_mt},
@@ -191,8 +190,7 @@ enum Message {
     StartLogging,
     StopLogging,
     ResumeLogging,
-    WroteFile(Result<usize, String>),
-    LogFlushed(Result<(), String>),
+    RawLogPoll,
     UpdateMlxGain(String),
     UpdateMlxResolution(String),
     UpdateMlxHallConf(String),
@@ -406,7 +404,8 @@ impl GkCalibration {
 #[derive(Default)]
 struct Context {
     sensor_watcher: Option<SensorWatcher>,
-    file_writer: Option<Arc<Mutex<BufWriter<File>>>>,
+    file_writer: Option<RawLogger>,
+    log_ingress: LogIngress,
     sensors: combo_box::State<SerialPortInfo>,
     ping_args: PingArgs,
     ping_field: Option<SensorField>,
@@ -449,11 +448,7 @@ struct Context {
     mlx_timing_status: Option<MlxTimingStatus>,
     ui_scale_steps: i8,
     logged_bytes: u64,
-    log_started_at: Option<std::time::Instant>,
-    log_queue: VecDeque<BoardFrame>,
-    log_write_in_progress: bool,
     log_stop_requested: bool,
-    log_finalize_in_progress: bool,
     log_write_failed: bool,
     log_file_dialog_open: bool,
     log_file_path: Option<PathBuf>,
@@ -838,33 +833,25 @@ fn compact_sample_to_sensor_field(
 fn log_status_text(context: &Context) -> String {
     let megabytes = context.logged_bytes as f64 / 1_000_000.0;
 
-    if context.file_writer.is_some() {
+    if let Some(writer) = &context.file_writer {
         let state = if context.log_stop_requested {
-            "stopping"
+            "draining"
+        } else if context.stream_status == "receiving" {
+            "recording"
         } else {
-            if context.stream_status == "receiving" { "recording" } else { "open / waiting for stream" }
+            "open / waiting for stream"
         };
-        let pending = context.log_queue.len()
-            + if context.log_write_in_progress { 1 } else { 0 };
-
-        if let Some(started_at) = context.log_started_at {
-            let elapsed_minutes = started_at.elapsed().as_secs_f64() / 60.0;
-            if elapsed_minutes > 0.0 {
-                return format!(
-                    "Log: {} · {:.2} MB written · {:.2} MB/min average · {} pending · compact board-frame v2 format",
-                    state,
-                    megabytes,
-                    megabytes / elapsed_minutes,
-                    pending,
-                );
-            }
-        }
-
+        let stats = writer.snapshot();
+        let pending = stats.pending();
+        let rate = writer.frames_per_second;
+        let eta = if context.log_stop_requested && pending > 0 && rate > 0.0 {
+            format!(" · estimated drain {:.1} s + final sync", pending as f64 / rate)
+        } else {
+            String::new()
+        };
         return format!(
-            "Log: {} · {:.2} MB written · {} pending · compact board-frame v2 format",
-            state,
-            megabytes,
-            pending,
+            "Log: {state} · {:.2} MB written · {} frames written this session · {:.0} frames/s · {pending} pending{eta}{}",
+            stats.bytes as f64 / 1e6, stats.written, rate, log_loss_status(stats),
         );
     }
 
@@ -875,6 +862,16 @@ fn log_status_text(context: &Context) -> String {
     } else {
         "Log: no filename selected — NOT recording · compact board-frame v2 format".into()
     }
+}
+
+fn log_loss_status(stats: raw_logger::LogStats) -> String {
+    if stats.queue_drops == 0 && stats.writer_unavailable == 0 && stats.upstream_missing == 0 {
+        return String::new();
+    }
+    format!(
+        " · FRAME LOSS: {} dropped (queue full), {} dropped (writer unavailable), {} missing before logging (device frame-ID gaps)",
+        stats.queue_drops, stats.writer_unavailable, stats.upstream_missing,
+    )
 }
 
 fn all_diagnostics_text(context: &Context) -> String {
@@ -1132,93 +1129,24 @@ async fn field_subscribe(client: HostClient<WireError>) -> Option<SensorSubscrip
     Some(SensorSubscription::new(subs))
 }
 
+async fn relay_live_frames(
+    mut frames: impl futures::Stream<Item = BoardFrame> + Unpin,
+    ingress: LogIngress,
+    ui: UnboundedSender<BoardFrame>,
+) {
+    use futures::StreamExt;
 
- // Never truncate a previous recording. The existence check and create are atomic.
-fn create_new_log(path: &std::path::Path) -> std::io::Result<BufWriter<File>> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    let mut writer = BufWriter::new(file);
-    writer.write_all(b"MLXBF002")?;
-    writer.flush()?;
-    Ok(writer)
-}
-
-// Append only to a completed, well-framed log. Never truncate/rewrite
-// the header or silently repair a file with an incomplete final frame.
-fn reopen_log_for_append(path: &std::path::Path) -> std::io::Result<(BufWriter<File>, u64)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::OpenOptions::new().read(true).append(true).open(path)?;
-    let size = file.metadata()?.len();
-    if size < 8 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Log too short for MLXBF002 header"));
-    }
-    let mut magic=[0_u8;8];
-    file.read_exact(&mut magic)?;
-    if &magic != b"MLXBF002" {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Not an MLXBF002 board-frame log"));
-    }
-    let mut offset=8_u64;
-    while offset<size {
-        if size-offset<4 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Truncated frame length at end of log"));
-        }
-        let mut bytes=[0_u8;4];
-        file.read_exact(&mut bytes)?;
-        let frame_len=u32::from_le_bytes(bytes) as u64;
-        if frame_len==0 || frame_len > BoardFrame::POSTCARD_MAX_SIZE as u64
-            || frame_len > size-offset-4 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                format!("Invalid or incomplete MLXBF002 record at byte {offset}")));
-        }
-        offset += 4+frame_len;
-        file.seek(SeekFrom::Start(offset))?;
-    }
-    Ok((BufWriter::new(file),size))
-}
-
-async fn write_frame_data(
-    writer: &Mutex<BufWriter<File>>,
-    frame: &BoardFrame,
-) -> Result<usize, String> {
-    let mut writer = writer.lock().await;
-    let mut data = [0; BoardFrame::POSTCARD_MAX_SIZE];
-    let encoded = postcard::to_slice(frame, &mut data)
-        .map_err(|err| format!("Failed to encode BoardFrame: {err}"))?;
-    let length = (encoded.len() as u32).to_le_bytes();
-    writer.write_all(&length).map_err(|err| err.to_string())?;
-    writer.write_all(encoded).map_err(|err| err.to_string())?;
-    Ok(length.len() + encoded.len())
-}
-
-fn next_log_write_task(context: &mut Context) -> Option<Task<Message>> {
-    if context.log_write_in_progress || context.log_finalize_in_progress {
-        return None;
-    }
-
-    if let Some(frame) = context.log_queue.pop_front() {
-        let Some(writer) = context.file_writer.as_ref().cloned() else {
-            context.log_queue.clear();
-            return None;
+    loop {
+        let frame = tokio::select! {
+            _ = ui.closed() => break,
+            frame = frames.next() => frame,
         };
-        context.log_write_in_progress = true;
-        return Some(Task::perform(
-            async move { write_frame_data(&*writer, &frame).await },
-            Message::WroteFile,
-        ));
-    }
-
-    if context.log_stop_requested {
-        if let Some(writer) = context.file_writer.as_ref().cloned() {
-            context.log_finalize_in_progress = true;
-            return Some(Task::perform(
-                async move { writer.lock().await.flush().map_err(|err| err.to_string()) },
-                Message::LogFlushed,
-            ));
+        let Some(frame) = frame else { break; };
+        ingress.offer(&frame);
+        if ui.send(frame).is_err() {
+            break;
         }
     }
-    None
 }
 
 async fn stop_field_stream(client: HostClient<WireError>) -> () {
@@ -1287,10 +1215,6 @@ fn ingest_board_frame(
             tasks.push(Task::perform(run_fit_job(job), Message::FitCompleted));
         }
     }
-    if !from_replay && context.file_writer.is_some() && !context.log_stop_requested {
-        context.log_queue.push_back(frame.clone());
-        if let Some(task) = next_log_write_task(context) { tasks.push(task); }
-    }
     Task::batch(tasks)
 }
 
@@ -1302,7 +1226,6 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             if context.offline_replay.is_some() || context.replay_loading
                 || (context.stream_status != "idle" && !context.stream_status.is_empty())
                 || context.file_writer.is_some() || context.log_stop_requested
-                || context.log_write_in_progress || context.log_finalize_in_progress
                 || context.log_file_dialog_open
             {
                 context.replay_notice = "Stop the hardware stream, finish/close logging, and unload any existing replay before opening a recording.".into();
@@ -2645,8 +2568,22 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             if let Some(sw) = &mut context.sensor_watcher {
                 let client = sw.get_client();
 
-                Task::future(field_subscribe(client)).and_then(|sub| {
-                    Task::run(sub, Message::ReceivedStreamFrame)
+                let ingress = context.log_ingress.clone();
+                Task::future(async move {
+                    let sub = field_subscribe(client).await?;
+                    ingress.reset_frame_sequence();
+                    // Iced's bounded event proxy can stall while rendering. Keep
+                    // consuming serial frames and preserve their order for live fits.
+                    let (ui, receiver) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(relay_live_frames(sub, ingress, ui));
+                    Some(receiver)
+                }).and_then(|receiver| {
+                    Task::run(
+                        futures::stream::unfold(receiver, |mut receiver| async move {
+                            receiver.recv().await.map(|frame| (frame, receiver))
+                        }),
+                        Message::ReceivedStreamFrame,
+                    )
                 })
             } else {
                 Task::none()
@@ -2685,8 +2622,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 context.log_notice = "Logging is disabled during offline replay; recorded source files are read-only.".into();
                 return Task::none();
             }
-            if context.file_writer.is_some() || context.log_stop_requested
-                || context.log_write_in_progress || context.log_finalize_in_progress {
+            if context.file_writer.is_some() || context.log_stop_requested {
                 context.log_notice = "Finish stopping/closing the current log before selecting a new file.".into();
                 return Task::none();
             }
@@ -2699,8 +2635,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
         },
         Message::FileOpened(picked) => {
             context.log_file_dialog_open=false;
-            if context.file_writer.is_some() || context.log_stop_requested
-                || context.log_write_in_progress || context.log_finalize_in_progress {
+            if context.file_writer.is_some() || context.log_stop_requested {
                 context.log_notice="File selection ignored: existing log is still open or closing.".into();
                 return Task::none();
             }
@@ -2718,11 +2653,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                     context.log_file_path=Some(path.clone());
                     context.log_resume_available=false;
                     context.logged_bytes=0;
-                    context.log_started_at=None;
-                    context.log_queue.clear();
-                    context.log_write_in_progress=false;
                     context.log_stop_requested=false;
-                    context.log_finalize_in_progress=false;
                     context.log_write_failed=false;
                     context.log_notice=format!(
                         "Filename selected (NOT recording): {}. Click Start Logging to create and record into it.",path.display());
@@ -2736,7 +2667,6 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             if context.file_writer.is_some() || context.log_stop_requested
-                || context.log_write_in_progress || context.log_finalize_in_progress
                 || context.log_file_dialog_open {
                 context.log_notice="Logging already active, selecting a file, or still closing.".into();
                 return Task::none();
@@ -2751,15 +2681,11 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             };
             // Atomic create_new protects against another application creating
             // the selected file between the file dialog and this click.
-            match create_new_log(&path) {
+            match create_new_log(&path).and_then(|file| RawLogger::start(file, 8, context.log_ingress.clone())) {
                 Ok(writer) => {
-                    context.file_writer=Some(Arc::new(Mutex::new(writer)));
+                    context.file_writer=Some(writer);
                     context.logged_bytes=8;
-                    context.log_started_at=Some(std::time::Instant::now());
-                    context.log_queue.clear();
-                    context.log_write_in_progress=false;
                     context.log_stop_requested=false;
-                    context.log_finalize_in_progress=false;
                     context.log_write_failed=false;
                     context.log_notice=format!(
                         "LOGGING STARTED: {}. Saving incoming board frames; start the field stream if needed.",path.display());
@@ -2780,7 +2706,6 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             if context.file_writer.is_some() || context.log_stop_requested
-                || context.log_write_in_progress || context.log_finalize_in_progress
                 || context.log_file_dialog_open {
                 context.log_notice = "Cannot resume until the prior log is fully flushed and closed.".into();
                 return Task::none();
@@ -2794,16 +2719,14 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             if let Some(path) = context.log_file_path.clone() {
-                match reopen_log_for_append(&path) {
+                match reopen_log_for_append(&path).and_then(|(file, bytes)| {
+                    RawLogger::start(file, bytes, context.log_ingress.clone()).map(|writer| (writer, bytes))
+                }) {
                     Ok((writer,bytes)) => {
-                        context.file_writer=Some(Arc::new(Mutex::new(writer)));
+                        context.file_writer=Some(writer);
                         context.log_resume_available=false;
                         context.logged_bytes=bytes;
-                        context.log_started_at=Some(std::time::Instant::now());
-                        context.log_queue.clear();
                         context.log_stop_requested=false;
-                        context.log_finalize_in_progress=false;
-                        context.log_write_in_progress=false;
                         context.log_notice=format!(
                             "APPENDING to existing log: {}. Previous bytes preserved; Start Field Stream if stopped.",path.display());
                     }
@@ -2818,44 +2741,35 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StopLogging => {
-            if context.file_writer.is_none() || context.log_stop_requested {
-                return Task::none();
+            if let Some(writer) = &mut context.file_writer {
+                context.log_stop_requested = true;
+                writer.stop();
+                context.log_notice = "Stopping log: draining frames and syncing to disk...".into();
             }
-            context.log_stop_requested = true;
-            context.log_notice = "Stopping log: draining frames and flushing to disk...".into();
-            next_log_write_task(context).unwrap_or_else(Task::none)
+            Task::none()
         },
-        Message::WroteFile(result) => {
-            context.log_write_in_progress = false;
-            match result {
-                Ok(bytes_written) => {
-                    context.logged_bytes = context.logged_bytes.saturating_add(bytes_written as u64);
-                }
-                Err(err) => {
-                    context.log_write_failed = true;
-                    context.log_queue.clear();
-                    context.log_stop_requested = true;
-                    context.log_notice = format!(
-                        "LOG WRITE ERROR: {err}. Stopped recording; inspect file integrity."
-                    );
+        Message::RawLogPoll => {
+            if let Some(writer) = &mut context.file_writer {
+                if let Some(result) = writer.poll() {
+                    let stats = writer.snapshot();
+                    context.logged_bytes = stats.bytes;
+                    context.file_writer = None;
+                    context.log_stop_requested = false;
+                    context.log_resume_available = result.is_ok();
+                    context.log_write_failed = result.is_err();
+                    let losses = log_loss_status(stats);
+                    context.log_notice = match result {
+                        Ok(()) => format!(
+                            "Log synced and closed. {} frames written this session{losses}. Resume previous log to append.",
+                            stats.written,
+                        ),
+                        Err(error) => format!(
+                            "RAW LOG ERROR: {error}. {} frames written before error, {} accepted frames unconfirmed{losses}. Append disabled; verify the file.",
+                            stats.written, stats.pending(),
+                        ),
+                    };
                 }
             }
-            next_log_write_task(context).unwrap_or_else(Task::none)
-        },
-        Message::LogFlushed(result) => {
-            context.file_writer = None;
-            context.log_started_at = None;
-            context.log_stop_requested = false;
-            context.log_finalize_in_progress = false;
-            context.log_resume_available = result.is_ok() && !context.log_write_failed;
-            context.log_notice = match result {
-                Err(err) => format!(
-                    "LOG FLUSH ERROR: {err}. Inspect file integrity before use."
-                ),
-                Ok(()) if context.log_write_failed =>
-                    "Log closed following a write error; inspect file integrity.".into(),
-                Ok(()) => "Log flushed and closed. Use Resume previous log (append), or Select File for a new one.".into(),
-            };
             Task::none()
         },
         Message::UpdateMlxGain(s) => {
@@ -3080,8 +2994,7 @@ fn view(context: &Context) -> Element<'_, Message> {
     ]);
 
     let can_manage_log=context.file_writer.is_none()
-        && !context.log_stop_requested && !context.log_finalize_in_progress
-        && !context.log_write_in_progress && !context.log_file_dialog_open
+        && !context.log_stop_requested && !context.log_file_dialog_open
         && context.offline_replay.is_none() && !context.replay_loading;
     let mut select_log_button=button("Select File");
     if can_manage_log {
@@ -3155,7 +3068,6 @@ fn view(context: &Context) -> Element<'_, Message> {
     let can_load_replay = context.offline_replay.is_none() && !context.replay_loading
         && (context.stream_status.is_empty() || context.stream_status == "idle")
         && context.file_writer.is_none() && !context.log_stop_requested
-        && !context.log_write_in_progress && !context.log_finalize_in_progress
         && !context.log_file_dialog_open;
     let mut replay_load_button = button("Open MLXBF002 recording");
     if can_load_replay {
@@ -4802,7 +4714,7 @@ mod tracking_mode_ui_tests {
         assert!(source.contains("OFFLINE REPLAY (not hardware)"));
         assert!(source.contains("Historical firmware gain/resolution is UNKNOWN"));
         assert!(source.contains("if !from_replay { context.gk_calibration.accept_frame(&frame); }"));
-        assert!(source.contains("if !from_replay && context.file_writer.is_some()"));
+        assert!(source.contains("ingress.offer(&frame);"));
     }
 
     #[test]
@@ -4854,8 +4766,8 @@ mod tracking_mode_ui_tests {
         }
     }
 
-    #[tokio::test]
-    async fn raw_wrap_latches_both_fit_modes_and_keeps_raw_log_frames() {
+    #[test]
+    fn raw_wrap_latches_both_fit_modes_and_keeps_raw_log_frames() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut context = Context::default();
@@ -4865,10 +4777,7 @@ mod tracking_mode_ui_tests {
         let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Independent));
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("mlx_wrap_{}_{suffix}.bin", std::process::id()));
-        let writer = Arc::new(Mutex::new(create_new_log(&path).unwrap()));
-        context.file_writer = Some(writer.clone());
-        // Queue behind an in-flight write while testing fit task dispatch.
-        context.log_write_in_progress = true;
+        context.file_writer = Some(RawLogger::start(create_new_log(&path).unwrap(), 8, context.log_ingress.clone()).unwrap());
 
         for (i, z_ut) in [7100.0, -7100.0, 50.0].into_iter().enumerate() {
             let mut frame = BoardFrame {
@@ -4876,6 +4785,7 @@ mod tracking_mode_ui_tests {
                 base_time_us: 1_000_000 + 40_000 * i as u64, ..Default::default()
             };
             frame.samples[12].bz_ut = z_ut;
+            context.log_ingress.offer(&frame);
             let tasks = update(&mut context, Message::ReceivedStreamFrame(frame));
             if i == 0 {
                 assert!(tasks.units() > 0);
@@ -4897,8 +4807,8 @@ mod tracking_mode_ui_tests {
         let _ = update(&mut context, Message::ResetTrackingFault);
         assert!(context.rigid_fit.input_unreliable().is_none());
         assert!(context.live_fits.fit_enabled());
-        assert!(Arc::ptr_eq(context.file_writer.as_ref().unwrap(), &writer));
-        assert!(context.log_write_in_progress);
+        assert_eq!(context.file_writer.as_ref().unwrap().snapshot().accepted, 3);
+
         assert_eq!(context.received_stream_frames, 3);
         assert!(context.sensor_traces.board_summaries()[0].selected_trace.len() == 3);
 
@@ -4910,9 +4820,11 @@ mod tracking_mode_ui_tests {
         next_fault.frame_id += 1;
         next_fault.base_time_us += 40_000;
         next_fault.samples[12].bz_ut = -9000.0;
+        context.log_ingress.offer(&recovered);
         let tasks = update(&mut context, Message::ReceivedStreamFrame(recovered));
         assert!(tasks.units() > 0);
         assert!(context.rigid_fit.input_unreliable().is_none());
+        context.log_ingress.offer(&next_fault);
         let tasks = update(&mut context, Message::ReceivedStreamFrame(next_fault));
         assert_eq!(tasks.units(), 0);
         assert!(context.rigid_fit.input_unreliable().unwrap().contains("18.00 mT"));
@@ -4923,18 +4835,22 @@ mod tracking_mode_ui_tests {
                    [1_040_000, 1_080_000, 1_160_000]);
         assert!(events.iter().all(|e| e.unix_ms > 0));
         assert!(all_diagnostics_text(&context).contains("Tracking fault manually reset"));
-        assert_eq!(context.log_queue.len(), 5);
-        for (i, (frame, expected_z)) in context.log_queue.drain(..)
-            .zip([7100.0, -7100.0, 50.0, 9000.0, -9000.0]).enumerate()
-        {
+        let _ = update(&mut context, Message::StopLogging);
+        let mut logger = context.file_writer.take().unwrap();
+        logger.join().unwrap();
+        let stats = logger.snapshot();
+        assert_eq!((stats.written, stats.pending(), stats.queue_drops), (5, 0, 0));
+        let recorded = std::fs::read(&path).unwrap();
+        let mut remaining = &recorded[8..];
+        for (i, expected_z) in [7100.0, -7100.0, 50.0, 9000.0, -9000.0].into_iter().enumerate() {
+            let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+            let frame: BoardFrame = postcard::from_bytes(&remaining[4..4 + len]).unwrap();
             assert_eq!(frame.base_time_us, 1_000_000 + 40_000 * i as u64);
             assert_eq!(frame.samples[12].bz_ut, expected_z);
-            write_frame_data(&writer, &frame).await.unwrap();
+            remaining = &remaining[4 + len..];
         }
-        writer.lock().await.flush().unwrap();
+        assert!(remaining.is_empty());
         assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 5);
-        context.file_writer = None;
-        drop(writer);
         std::fs::remove_file(path).unwrap();
 
         let _ = update(&mut context, Message::StartFieldStream);
@@ -5032,9 +4948,15 @@ pub fn main() -> iced::Result {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(stage_replay::run_cli(&args));
     }
+    if std::env::args().nth(1).as_deref() == Some("log-benchmark") {
+        std::process::exit(logger_benchmark::run_cli());
+    }
     iced::application(Context::default, update, view)
         .subscription(|context: &Context| {
             let mut subscriptions = Vec::new();
+            if context.file_writer.is_some() {
+                subscriptions.push(iced::time::every(Duration::from_millis(250)).map(|_| Message::RawLogPoll));
+            }
             if context.cbct_importing {
                 subscriptions.push(
                     iced::time::every(std::time::Duration::from_millis(250))
@@ -5116,6 +5038,71 @@ mod logging_safety_tests {
         assert_eq!(context.logged_bytes,before.len() as u64);
         context.file_writer=None;
         assert_eq!(fs::read(&path).unwrap(),before);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stop_drains_preserves_existing_bytes_and_resume_appends_in_order() {
+        let path = fresh_test_path();
+        let mut context = Context::default();
+        context.log_file_path = Some(path.clone());
+        let frames: Vec<_> = (0..600).map(|i| {
+            let mut frame = BoardFrame {
+                board_id: (i % 3) as u16, frame_id: i / 3, sensor_mask: 0xffff,
+                base_time_us: 15_000 + u64::from(i) * 100, ..Default::default()
+            };
+            frame.samples[0].bx_ut = i as f32;
+            frame.samples[0].by_ut = -0.0;
+            frame.samples[0].time_offset_us = i as u16;
+            frame
+        }).collect();
+        let segments = 0..2;
+        for (i, command) in segments.zip([Message::StartLogging, Message::ResumeLogging]) {
+            let _ = update(&mut context, command);
+            assert!(context.file_writer.is_some());
+            for frame in &frames[300*i..300*(i+1)] { context.log_ingress.offer(frame); }
+            let _ = update(&mut context, Message::StopLogging);
+            context.log_ingress.offer(&BoardFrame::default()); // rejected after cut-off
+            let start = std::time::Instant::now();
+            while context.file_writer.is_some() {
+                let _ = update(&mut context, Message::RawLogPoll);
+                assert!(start.elapsed() < Duration::from_secs(5), "writer did not close");
+                std::thread::yield_now();
+            }
+            assert!(context.log_resume_available, "{}", context.log_notice);
+            let mut expected = raw_logger::MAGIC.to_vec();
+            for frame in &frames[..300*(i+1)] {
+                // Use the old record format directly as an independent oracle.
+                let payload = postcard::to_stdvec(frame).unwrap();
+                expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                expected.extend_from_slice(&payload);
+            }
+            assert_eq!(fs::read(&path).unwrap(), expected);
+            assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 300*(i+1));
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_frames_are_logged_without_consuming_ui_messages() {
+        let path = fresh_test_path();
+        let ingress = LogIngress::default();
+        let mut logger = RawLogger::start(create_new_log(&path).unwrap(), 8, ingress.clone()).unwrap();
+        let (ui, mut pending_ui) = tokio::sync::mpsc::unbounded_channel();
+        let frames: Vec<_> = (0..512).map(|frame_id| BoardFrame {
+            frame_id,
+            sensor_mask: 0xffff,
+            base_time_us: u64::from(frame_id) * 29_200,
+            ..Default::default()
+        }).collect();
+        relay_live_frames(futures::stream::iter(frames.iter().cloned()), ingress, ui).await;
+        logger.join().unwrap();
+        assert_eq!(logger.snapshot().written, 512);
+        assert_eq!(OfflineRecording::load(&path).unwrap().total_frames(), 512);
+        for frame in frames {
+            assert_eq!(pending_ui.try_recv().unwrap(), frame);
+        }
+        assert!(pending_ui.try_recv().is_err());
         fs::remove_file(path).unwrap();
     }
 
