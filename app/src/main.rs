@@ -34,6 +34,7 @@ use gk_background::GkBackgroundFile;
 mod stage_presets;
 use stage_presets::MagnetLocationPreset;
 use rigid_fit::{RigidFitCompletion, RigidFitJob, RigidLiveFit, RigidProfile, RigidSummary};
+use rigid_fit::MagnetDimensions;
 use live_fit::{BoardFitSummary, BoardLiveFits, FitCompletion, FitJob, MagnetPreset};
 use rfd::FileHandle;
 use sensor_monitor::MagneticData;
@@ -45,7 +46,7 @@ use std::fs::File;
 
 use crate::sensor_monitor::{SensorSubscription, SensorWatcher};
 use iced::widget::{
-    button, column, combo_box, container, pick_list, row, scrollable, text, text_input,
+    button, checkbox, column, combo_box, container, pick_list, row, scrollable, text, text_input,
 };
 use iced::{Element, Length, Task};
 use std::fmt::{Display, format};
@@ -141,6 +142,11 @@ enum Message {
     ApproveCadGkRegistration,
     RevokeCadGkRegistration,
     CalibrateGkTracking,
+    SetMarkerFreeStage(bool),
+    SelectMagnetSize(usize, MagnetSizeChoice),
+    EditMagnetDiameter(usize, String),
+    EditMagnetThickness(usize, String),
+    ApplyMagnetDimensions,
     EnableExperimentalGkTracking,
     ExportGkCalibration,
     GkCalibrationExportPicked(Option<PathBuf>),
@@ -263,6 +269,70 @@ impl SensorGridCollection {
 
 // Per-experiment acquisition. The raw firmware order and axes are never guessed
 // from CT detector ordering. A new CT or port invalidates these measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MagnetSizeChoice { Small, Large, Custom }
+
+impl std::fmt::Display for MagnetSizeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Small => "Small · Ø7.9375 × 3.175 mm",
+            Self::Large => "Large · Ø7.9375 × 6.35 mm",
+            Self::Custom => "Custom",
+        })
+    }
+}
+
+const MAGNET_LOCATIONS: [&str; 3] = ["Patient Left", "Patient Right", "Top of Head"];
+
+struct MagnetSetup {
+    applied: [MagnetDimensions; 3],
+    choices: [MagnetSizeChoice; 3],
+    diameter: [String; 3],
+    thickness: [String; 3],
+    recalibration_required: bool,
+}
+
+impl Default for MagnetSetup {
+    fn default() -> Self {
+        let mut setup = Self {
+            applied: MagnetDimensions::GK_DEFAULT, choices: [MagnetSizeChoice::Small; 3],
+            diameter: Default::default(), thickness: Default::default(), recalibration_required: false,
+        };
+        setup.load_dimensions(MagnetDimensions::GK_DEFAULT);
+        setup
+    }
+}
+
+impl MagnetSetup {
+    fn load_dimensions(&mut self, sizes: [MagnetDimensions; 3]) {
+        self.applied = sizes;
+        self.choices = sizes.map(|size| match size {
+            MagnetDimensions::SMALL => MagnetSizeChoice::Small,
+            MagnetDimensions::LARGE => MagnetSizeChoice::Large,
+            _ => MagnetSizeChoice::Custom,
+        });
+        self.diameter = sizes.map(|size| size.diameter_mm.to_string());
+        self.thickness = sizes.map(|size| size.thickness_mm.to_string());
+    }
+
+    fn requested(&self) -> Result<[MagnetDimensions; 3], String> {
+        let mut dims = self.applied;
+        for (i, size) in dims.iter_mut().enumerate() {
+            let invalid = || format!("{}: enter finite positive diameter and thickness in mm", MAGNET_LOCATIONS[i]);
+            *size = match self.choices[i] {
+                MagnetSizeChoice::Small => MagnetDimensions::SMALL,
+                MagnetSizeChoice::Large => MagnetDimensions::LARGE,
+                MagnetSizeChoice::Custom => MagnetDimensions {
+                    diameter_mm: self.diameter[i].trim().parse().map_err(|_| invalid())?,
+                    thickness_mm: self.thickness[i].trim().parse().map_err(|_| invalid())?,
+                },
+            };
+            if !size.valid() { return Err(invalid()); }
+        }
+        Ok(dims)
+    }
+}
+
 #[derive(Default)]
 struct GkCalibration {
     background: Option<[[[f64; 3]; 16]; 3]>,
@@ -362,6 +432,8 @@ struct Context {
     hdmm_ct_review_note: String,
     hdmm_ct_status: String,
     gk_calibration: GkCalibration,
+    magnet_setup: MagnetSetup,
+    marker_free_stage: bool,
     cbct_importing: bool,
     cbct_status: String,
     cbct_progress: Option<Arc<std::sync::Mutex<cbct_geometry::ImportProgress>>>,
@@ -393,6 +465,21 @@ struct Context {
 }
 
 impl Context {
+    fn activate_gk_profile(&mut self, profile: RigidProfile, background: Option<[[[f64; 3]; 16]; 3]>) {
+        let dimensions = std::array::from_fn(|i| MagnetDimensions {
+            diameter_mm: profile.magnets[i].diameter_mm,
+            thickness_mm: profile.magnets[i].thickness_mm,
+        });
+        let strengths = std::array::from_fn(|i| profile.magnets[i].remanence_mt);
+        self.magnet_setup.load_dimensions(dimensions);
+        self.magnet_setup.recalibration_required = false;
+        self.live_fits.set_gk_magnets(dimensions, strengths);
+        self.live_fits.set_gk_background(background);
+        self.rigid_fit.set_experimental_gk_profile(profile, background);
+        self.live_fits.set_fit_enabled(self.tracking_mode == TrackingMode::Independent
+            && self.rigid_fit.input_unreliable().is_none());
+    }
+
     /// A candidate/approval from an earlier CT must not be reused after a new
     /// scan or a different CBCT detector is selected.
     fn clear_hdmm_ct_review(&mut self) {
@@ -810,6 +897,24 @@ fn p_to_json(p: &RigidProfile) -> serde_json::Value {
     })
 }
 
+type TrackingProfileImport = (RigidProfile, Option<[[[f64; 3]; 16]; 3]>, Option<bool>, bool);
+
+fn load_tracking_profile(source: &str) -> Result<TrackingProfileImport, String> {
+    let value: serde_json::Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
+    if value["format"].as_str() == Some("gk_experiment_calibration_inputs_v1") {
+        let candidate = value.pointer("/calibration_candidate/candidate_profile")
+            .filter(|p| !p.is_null()).ok_or("Export has no calibrated profile")?;
+        let profile = RigidProfile::from_json(&candidate.to_string())?;
+        let background = serde_json::from_value(value["background_raw_mt"].clone())
+            .map_err(|e| e.to_string())?;
+        return Ok((profile, background, value["marker_free_stage"].as_bool(), true));
+    }
+    let profile = RigidProfile::from_json(source)?;
+    let gk = profile.name.starts_with("GK ") && profile.coordinate_frame.as_deref() == Some("DICOM_LPS_mm");
+    let marker_free = profile.name.starts_with("GK marker-free").then_some(true);
+    Ok((profile, None, marker_free, gk))
+}
+
 fn save_gk_background_file(
     window: &dyn iced::Window,
 ) -> impl Future<Output = Option<PathBuf>> + use<> {
@@ -1210,6 +1315,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                     context.rigid_fit.reset_input_guard_for_new_acquisition();
                     context.rigid_fit.set_presence(presence);
                     context.gk_calibration = GkCalibration::default();
+                    context.magnet_setup.recalibration_required = false;
                     context.cbct_geometry = None;
                     context.hdmm_marker_coordinate_input.clear();
                     context.hdmm_sticker_source_status.clear();
@@ -1245,9 +1351,9 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             if let Some(replay) = &mut context.offline_replay {
                 replay.restart();
                 context.sensor_traces.reset_histories();
-                context.live_fits = BoardLiveFits::default();
-                context.live_fits.set_fit_enabled(context.tracking_mode == TrackingMode::Independent);
-                context.live_fits.set_presence(context.board_presence.clone());
+                context.live_fits.reset_for_replay();
+                context.live_fits.set_fit_enabled(context.tracking_mode == TrackingMode::Independent
+                    && !context.magnet_setup.recalibration_required);
                 context.rigid_fit.reset_input_guard_for_new_acquisition();
                 context.received_stream_frames = 0;
                 context.replay_notice = "Replay reset to first frame. Press Play; no original file was changed.".into();
@@ -1361,6 +1467,10 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SelectMagnetLocations(preset) => {
+            if context.magnet_setup.recalibration_required || context.marker_free_stage { return Task::none(); }
+            if preset == MagnetLocationPreset::A1Demo {
+                context.live_fits.clear_gk_magnets();
+            }
             context.rigid_fit.select_location_preset(preset);
             Task::none()
         }
@@ -1374,8 +1484,21 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             if let Some(path) = path {
                 match std::fs::read_to_string(&path)
                     .map_err(|e| e.to_string())
-                    .and_then(|src| RigidProfile::from_json(&src)) {
-                    Ok(profile) => context.rigid_fit.set_profile(profile),
+                    .and_then(|src| load_tracking_profile(&src)) {
+                    Ok((profile, raw_background, marker_free, gk_profile)) => {
+                        if gk_profile {
+                            if let Some(marker_free) = marker_free {
+                                context.marker_free_stage = marker_free;
+                                context.clear_hdmm_ct_review();
+                            }
+                            context.activate_gk_profile(profile, raw_background);
+                        } else if context.magnet_setup.recalibration_required || context.marker_free_stage {
+                            context.rigid_fit.set_status("Load a matching GK calibration or recalibrate the selected magnet dimensions.");
+                        } else {
+                            context.live_fits.clear_gk_magnets();
+                            context.rigid_fit.set_profile(profile);
+                        }
+                    }
                     Err(e) => context.rigid_fit.set_status(format!("Rigid profile load failed: {e}")),
                 }
             }
@@ -1492,8 +1615,13 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                     });
                 match loaded {
                     Ok(geometry) => {
-                        context.cbct_status = "CT initial geometry imported for review. HDMM sticker NOT SEARCHED; reimport the source ZIP/folder to find sticker candidates. Live magnetic profile unchanged.".into();
-                        context.cbct_geometry = Some(geometry);
+                        context.cbct_status = if context.marker_free_stage {
+                        "Marker-free stage: CT geometry ready for sensor mapping and review."
+                    } else {
+                        "CT initial geometry imported for review. Optical HDMM sticker NOT SEARCHED."
+                    }.into();
+                        context.live_fits.set_gk_magnets(context.magnet_setup.applied, [1480.0; 3]);
+                    context.cbct_geometry = Some(geometry);
                     // Preserve previously captured raw reference/background
                     // when DICOM is processed after acquisition. Review scan
                     // correspondence before enabling experimental tracking.
@@ -1549,11 +1677,14 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             match result {
                 Ok(geometry) => {
                     context.clear_hdmm_ct_review();
-                    context.cbct_status = if geometry.markers.is_empty() {
+                    context.cbct_status = if context.marker_free_stage {
+                        "Marker-free stage: CT geometry ready for sensor mapping and review.".into()
+                    } else if geometry.markers.is_empty() {
                         format!("{}: 3 magnets and 48 chips detected; NO glass BB. Geometry ready for review. Optical HDMM sticker NOT SEARCHED; use Find HDMM candidates.",context.cbct_detector_variant)
                     } else {
                         format!("{}: initial geometry ready for review. Optical HDMM sticker NOT SEARCHED; use Find HDMM candidates. No magnetic calibration activated.",context.cbct_detector_variant)
                     };
+                    context.live_fits.set_gk_magnets(context.magnet_setup.applied, [1480.0; 3]);
                     context.cbct_geometry = Some(geometry);
                 context.gk_calibration.calibrated_candidate = None;
                 context.gk_calibration.cad_review_preview = None;
@@ -1785,6 +1916,54 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 "Mapping approval revoked. Experimental tracking disabled.".into();
             Task::none()
         }
+        Message::SetMarkerFreeStage(enabled) => {
+            context.marker_free_stage = enabled;
+            if enabled {
+                context.clear_hdmm_ct_review();
+                context.hdmm_marker_coordinate_input.clear();
+                context.hdmm_sticker_source_status.clear();
+                context.rigid_fit.clear_hdmm_target();
+                if !context.rigid_fit.enabled() {
+                    context.live_fits.set_gk_magnets(context.magnet_setup.applied, [1480.0; 3]);
+                }
+            }
+            Task::none()
+        }
+        Message::SelectMagnetSize(i, choice) => {
+            context.magnet_setup.choices[i] = choice;
+            Task::none()
+        }
+        Message::EditMagnetDiameter(i, value) => {
+            context.magnet_setup.diameter[i] = value;
+            Task::none()
+        }
+        Message::EditMagnetThickness(i, value) => {
+            context.magnet_setup.thickness[i] = value;
+            Task::none()
+        }
+        Message::ApplyMagnetDimensions => {
+            if context.offline_replay.is_some() { return Task::none(); }
+            match context.magnet_setup.requested() {
+                Ok(sizes) if sizes != context.magnet_setup.applied => {
+                    context.magnet_setup.load_dimensions(sizes);
+                    context.magnet_setup.recalibration_required = true;
+                    context.gk_calibration.calibrated_candidate = None;
+                    context.gk_calibration.capturing = None;
+                    context.gk_calibration.reference = None;
+                    context.rigid_fit.invalidate_for_gk_calibration();
+                    context.live_fits.set_gk_magnets(sizes, [1480.0; 3]);
+                    context.live_fits.set_fit_enabled(false);
+                    context.gk_calibration.status =
+                        "Magnet dimensions applied. Capture a new stationary reference and recalibrate. CT geometry, mapping approval and measured background are retained.".into();
+                }
+                Ok(sizes) if !context.rigid_fit.enabled() => {
+                    context.live_fits.set_gk_magnets(sizes, [1480.0; 3]);
+                }
+                Ok(_) => {}
+                Err(error) => context.gk_calibration.status = error,
+            }
+            Task::none()
+        }
         Message::CalibrateGkTracking => {
             if context.offline_replay.is_some() {
                 context.replay_notice = "Do not treat old replay frames as a new CT/Hall calibration. Load a verified matching rigid profile if needed.".into();
@@ -1795,11 +1974,14 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 let geometry = context.cbct_geometry.as_ref().ok_or("Import the current CT first")?;
                 let reference = context.gk_calibration.reference.as_ref()
                     .ok_or("Capture the stationary magnet fields first")?;
-                let mut profile=if context.gk_calibration.cad_mapping_approved {
-                    geometry.experimental_candidate_profile_with_reviewed_cad()?
-                } else {
-                    geometry.experimental_candidate_profile()?
-                };
+                if context.magnet_setup.requested()? != context.magnet_setup.applied {
+                    return Err("Apply the edited magnet dimensions before calibrating".into());
+                }
+                let mut profile = geometry.experimental_profile_with_dimensions(
+                    context.gk_calibration.cad_mapping_approved, context.magnet_setup.applied)?;
+                if context.marker_free_stage {
+                    profile.name = "GK marker-free rotational stage".into();
+                }
                 let background_used=context.gk_calibration.background.is_some();
                 let (strengths,rmse)=if let Some(background)=context.gk_calibration.background.as_ref() {
                     rigid_fit::fit_magnet_strengths(&profile,background,reference)?
@@ -1848,11 +2030,11 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             if let Some((profile,rmse)) = context.gk_calibration.calibrated_candidate.clone() {
-                context.rigid_fit.set_experimental_gk_profile(profile,context.gk_calibration.background);
+                context.activate_gk_profile(profile, context.gk_calibration.background);
                 context.tracking_mode=TrackingMode::Rigid6Dof;
                 context.live_fits.set_fit_enabled(false);
                 context.gk_calibration.status=format!(
-                    "EXPERIMENTAL 6-DOF model enabled (stationary field RMSE {rmse:.4} mT). Compare with HDMM and raw/independent tracking; not yet validated.");
+                    "EXPERIMENTAL 6-DOF model enabled (stationary field RMSE {rmse:.4} mT). Review translation and rotation against stage motion.");
             } else {
                 context.gk_calibration.status="No accepted experimental candidate; recalibrate.".into();
             }
@@ -1888,7 +2070,9 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                                 "frame_of_reference_uid": geometry.frame_uid,
                                 "selected_detector_variant": geometry.selected_detector_variant,
                                 "hybrid_source_sha256": geometry.hybrid_source_sha256,
-                                "status": "unreviewed",
+                                "status": if geometry.markers.is_empty() {
+                                    "unreviewed_optional_bb_absent"
+                                } else { "unreviewed" },
                                 "requires_review": true,
                                 "objects": geometry.magnets.iter().map(|m|serde_json::json!({
                                     "kind":"magnet","name":m.name,
@@ -1965,6 +2149,8 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                                 "not_measured_board_constant_nuisance_fit_if_calibrated"
                             },
                             "stationary_raw_mt": reference,
+                            "marker_free_stage": context.marker_free_stage,
+                            "magnet_dimensions_left_right_superior_mm": context.magnet_setup.applied,
                             "calibration_candidate": context.gk_calibration.calibrated_candidate.as_ref()
                                 .map(|(p,rmse)|serde_json::json!({
                                     "signed_strengths_mt": p.magnets.iter().map(|m|m.remanence_mt).collect::<Vec<_>>(),
@@ -1992,6 +2178,8 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                             "not_measured"
                         },
                         "stationary_raw_mt":reference,
+                        "marker_free_stage":context.marker_free_stage,
+                        "magnet_dimensions_left_right_superior_mm":context.magnet_setup.applied,
                         "calibration_candidate":null,
                         "calibration_model_activated":false,
                         "warning":"No verified CT geometry in this export; pair with matching DICOM scan offline. Do not treat absent background as zero."
@@ -2018,6 +2206,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::FindHdmmCtCandidates => {
+            if context.marker_free_stage { return Task::none(); }
             if context.cbct_importing || context.hdmm_ct_searching ||
                 context.hdmm_ct_approving { return Task::none(); }
             let Some(geometry) = context.cbct_geometry.clone() else {
@@ -2201,6 +2390,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ImportReviewedHdmmSticker => {
+            if context.marker_free_stage { return Task::none(); }
             if context.cbct_geometry.is_none() {
                 context.hdmm_sticker_source_status =
                     "Import matching CT geometry BEFORE loading a reviewed HDMM marker.".into();
@@ -2254,6 +2444,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ApplyHdmmMarkerCoordinates => {
+            if context.marker_free_stage { return Task::none(); }
             // Only a measured reflective sticker point, not a generic CT
             // glass BB. This point is not supplied by the automatic detector.
             let values=context.hdmm_marker_coordinate_input
@@ -2307,6 +2498,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             // after the acquisition's raw input was invalidated.
             context.live_fits.set_fit_enabled(
                 mode == TrackingMode::Independent &&
+                !context.magnet_setup.recalibration_required &&
                 context.rigid_fit.input_unreliable().is_none()
             );
             Task::none()
@@ -2351,6 +2543,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             context.sensor_traces.reset_histories();
             context.live_fits.set_fit_enabled(
                 context.tracking_mode == TrackingMode::Independent
+                    && !context.magnet_setup.recalibration_required
             );
             context.gk_calibration.capturing = None;
             context.stream_status = "detecting boards".to_string();
@@ -3369,17 +3562,21 @@ fn view(context: &Context) -> Element<'_, Message> {
                 button("Save calibration data").on_press(Message::ExportGkCalibration)
             } else { button("Save calibration data") },
             text("Keep DICOM and raw Hall logs for offline analysis. Save calibration data before leaving the GK setup."),
-            button("Load legacy calibration").on_press(Message::LoadRigidProfile),
+            button("Load calibration profile or export").on_press(Message::LoadRigidProfile),
             text(profile_status),
             row![
                 if rigid.result.is_some() {
-                    button("Set rigid/HDMM zero").on_press(Message::ResetRigidZero)
+                    button(if rigid.hdmm_point_ready { "Set rigid/HDMM zero" } else { "Set rigid zero" }).on_press(Message::ResetRigidZero)
                 } else { button("Set rigid/HDMM zero") },
                 text(if rigid.zero_ready { "Reference set" } else { "Reference not set" }),
             ].spacing(8),
             text(position_line.clone()),
             text(rotation_line.clone()),
-            text("HDMM sticker location is configured in the separate CT sticker review panel. Set zero here only after an accepted rigid fit, at the same stationary pose as the vendor optical HDMM zero."),
+            text(if rigid.hdmm_point_ready && !context.marker_free_stage {
+                "Set zero at the same stationary pose as the vendor optical HDMM zero."
+            } else {
+                "Set the rigid zero after an accepted stationary pose."
+            }),
             text(format!("Tracking status: {}", rigid.status)),
             text(fit_quality.clone()),
         ].spacing(9))
@@ -3390,6 +3587,39 @@ fn view(context: &Context) -> Element<'_, Message> {
         // Put LIVE tracking and raw sensor traces together ABOVE long CT
         // detection/calibration details. A positioning operator should never
         // need to scroll through the DICOM setup just to see a range warning.
+        let mut magnet_controls = column![text("GK magnet dimensions (mm)")].spacing(6);
+        for (i, label) in MAGNET_LOCATIONS.into_iter().enumerate() {
+            let mut controls = row![
+                text(label).width(140),
+                pick_list([MagnetSizeChoice::Small, MagnetSizeChoice::Large, MagnetSizeChoice::Custom],
+                          Some(context.magnet_setup.choices[i]), move |choice| Message::SelectMagnetSize(i, choice)),
+                text(format!("Applied: Ø{} × {}", context.magnet_setup.applied[i].diameter_mm,
+                             context.magnet_setup.applied[i].thickness_mm)),
+            ].spacing(8);
+            if context.magnet_setup.choices[i] == MagnetSizeChoice::Custom {
+                controls = controls
+                    .push(text_input("Diameter (mm)", &context.magnet_setup.diameter[i])
+                          .on_input(move |value| Message::EditMagnetDiameter(i, value)).width(120))
+                    .push(text_input("Thickness (mm)", &context.magnet_setup.thickness[i])
+                          .on_input(move |value| Message::EditMagnetThickness(i, value)).width(120));
+            }
+            magnet_controls = magnet_controls.push(controls);
+        }
+        if context.offline_replay.is_none() {
+            magnet_controls = magnet_controls.push(button("Apply magnet dimensions").on_press(Message::ApplyMagnetDimensions));
+        }
+        if context.magnet_setup.recalibration_required {
+            magnet_controls = magnet_controls.push(text(context.gk_calibration.status.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph));
+        } else if context.offline_replay.is_none() {
+            match context.magnet_setup.requested() {
+                Err(error) => magnet_controls = magnet_controls.push(text(error)),
+                Ok(sizes) if sizes != context.magnet_setup.applied => {
+                    magnet_controls = magnet_controls.push(text("Apply the selected dimensions before calibration."));
+                }
+                Ok(_) => {}
+            }
+        }
         let live_range_message = live_hall_range_status(context);
         let live_trace_limits = live_hall_trace_guides(context);
         let live_range_color = if live_range_message.contains("BACK OFF MAGNET") {
@@ -3452,7 +3682,7 @@ fn view(context: &Context) -> Element<'_, Message> {
         } else {
             "HDMM sticker not configured. Use the CT sticker review panel below (the CBCT import does not run sticker detection)."
         };
-        let rigid_plots = column![
+        let hdmm_plots = column![
             text(if rigid.input_unreliable.is_some() {
                 "HDMM PREDICTION INVALID NOW — plot contains FROZEN earlier accepted estimates (NOT live HDMM)"
             } else {
@@ -3471,6 +3701,12 @@ fn view(context: &Context) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             hdmm_prediction_plot(rigid.hdmm_history),
+        ].spacing(9).width(Length::Fill);
+        let mut rigid_plots = column![].spacing(9).width(Length::Fill);
+        if rigid.hdmm_point_ready && !context.marker_free_stage {
+            rigid_plots = rigid_plots.push(hdmm_plots);
+        }
+        let rigid_plots = rigid_plots.push(column![
             text(if rigid.input_unreliable.is_some() {
                 "FROZEN PRE-FAULT RIGID MOTION — NOT CURRENT TRACKING"
             } else {
@@ -3503,7 +3739,7 @@ fn view(context: &Context) -> Element<'_, Message> {
             .padding(10)
             .width(Length::Fill)
             .style(iced::widget::container::bordered_box),
-        ].spacing(9).width(Length::Fill);
+        ].spacing(9).width(Length::Fill));
 
         if context.dashboard_tab == DashboardTab::LiveTracking {
             // Put guide instructions ABOVE both chart sections, never in a
@@ -3597,9 +3833,11 @@ fn view(context: &Context) -> Element<'_, Message> {
         }
         // CT import/mapping remains available when needed, but does not
         // obstruct monitoring during an active 6DOF positioning experiment.
+        rigid_content = rigid_content.push(dicom_panel);
+        if !context.marker_free_stage {
+            rigid_content = rigid_content.push(hdmm_panel);
+        }
         rigid_content = rigid_content
-            .push(dicom_panel)
-            .push(hdmm_panel)
             .push(cad_mapping_panel)
             .push(tracking_panel);
 
@@ -3680,14 +3918,15 @@ fn view(context: &Context) -> Element<'_, Message> {
 
                         row![
                             text("Magnet:"),
-                            pick_list(
-                                magnet_options,
-                                Some(summary.magnet_preset),
-                                move |preset| Message::SelectBoardMagnetPreset {
-                                    board_id,
-                                    preset,
-                                },
-                            ),
+                            if let Some(size) = summary.gk_dimensions {
+                                Element::from(text(format!("Ø{} × {} mm (GK setup)",
+                                                           size.diameter_mm, size.thickness_mm)))
+                            } else {
+                                Element::from(pick_list(
+                                    magnet_options, Some(summary.magnet_preset),
+                                    move |preset| Message::SelectBoardMagnetPreset { board_id, preset },
+                                ))
+                            },
                             text(format!(
                                 "Effective scale: {:.3}×",
                                 summary.magnet_effective_scale,
@@ -3758,6 +3997,10 @@ fn view(context: &Context) -> Element<'_, Message> {
             ].spacing(8));
         }
 
+        mode_header = mode_header
+            .push(checkbox(context.marker_free_stage).label("Marker-free rotational stage")
+                  .on_toggle(Message::SetMarkerFreeStage))
+            .push(magnet_controls);
         container(mode_header.push(selected_content))
             .padding(10).width(Length::Fill)
     };
@@ -4012,6 +4255,115 @@ mod tracking_mode_ui_tests {
     use super::*;
 
     #[test]
+    fn marker_free_stage_calibrates_mixed_magnets_and_round_trips_export() {
+        let mut report = crate::cbct_geometry::tests::synthetic_reviewed_cad_report();
+        report["objects"].as_array_mut().unwrap().retain(|o| o["kind"] != "bb");
+        report["status"] = serde_json::json!("unreviewed_optional_bb_absent");
+        let geometry = cbct_geometry::CbctGeometry::from_detector_json(
+            &report.to_string(), "marker-free-stage.json".into(), "qc".into(),
+        ).unwrap();
+        assert!(geometry.markers.is_empty());
+        let mut context = Context::default();
+        assert_eq!(context.magnet_setup.applied, MagnetDimensions::GK_DEFAULT);
+        let _ = update(&mut context, Message::SetMarkerFreeStage(true));
+        let _ = update(&mut context, Message::CbctImportCompleted(Ok(geometry.clone())));
+        context.gk_calibration.cad_review_preview = Some(geometry.registration_review_cad_preview().unwrap());
+        let _ = update(&mut context, Message::ApproveCadGkRegistration);
+        assert!(context.gk_calibration.cad_mapping_approved);
+
+        let _ = update(&mut context, Message::SelectMagnetSize(0, MagnetSizeChoice::Large));
+        let _ = update(&mut context, Message::SelectMagnetSize(2, MagnetSizeChoice::Custom));
+        let _ = update(&mut context, Message::EditMagnetDiameter(2, "8.5".into()));
+        let _ = update(&mut context, Message::EditMagnetThickness(2, "-4.2".into()));
+        let _ = update(&mut context, Message::ApplyMagnetDimensions);
+        assert_eq!(context.magnet_setup.applied, MagnetDimensions::GK_DEFAULT);
+        let _ = update(&mut context, Message::EditMagnetThickness(2, "4.2".into()));
+        let _ = update(&mut context, Message::ApplyMagnetDimensions);
+        assert!(context.magnet_setup.recalibration_required);
+        assert!(context.gk_calibration.cad_mapping_approved);
+        assert!(context.cbct_geometry.is_some());
+        let sizes = [MagnetDimensions::LARGE, MagnetDimensions::SMALL,
+                     MagnetDimensions { diameter_mm: 8.5, thickness_mm: 4.2 }];
+        assert_eq!(context.magnet_setup.applied, sizes);
+        let _ = update(&mut context, Message::SelectTrackingMode(TrackingMode::Independent));
+        assert!(!context.live_fits.fit_enabled());
+
+        let strengths = [1320., -1420., 1300.];
+        let mut truth = geometry.experimental_profile_with_dimensions(true, sizes).unwrap();
+        for (magnet, strength) in truth.magnets.iter_mut().zip(strengths) {
+            magnet.remanence_mt = strength;
+        }
+        let world = rigid_fit::forward_board_fields_mt(&truth, [0.; 6]);
+        let mut raw = world;
+        for b in &truth.boards {
+            let id = b.raw_board_id as usize;
+            for chip in 0..16 {
+                raw[id][chip] = std::array::from_fn(|axis| {
+                    (0..3).map(|i| b.raw_to_world[i][axis] * world[id][chip][i]).sum()
+                });
+            }
+        }
+        context.gk_calibration.background = Some([[[0.; 3]; 16]; 3]);
+        context.gk_calibration.reference = Some(raw);
+        let _ = update(&mut context, Message::CalibrateGkTracking);
+        let (profile, rmse) = context.gk_calibration.calibrated_candidate.as_ref()
+            .unwrap_or_else(|| panic!("{}", context.gk_calibration.status));
+        assert!(*rmse < 1e-9);
+        for (m, s) in profile.magnets.iter().zip(strengths) {
+            assert!((m.remanence_mt-s).abs() < 1e-6);
+        }
+        let _ = update(&mut context, Message::EnableExperimentalGkTracking);
+        assert!(context.rigid_fit.enabled());
+        assert!(!context.rigid_fit.summary().hdmm_point_ready);
+
+        let path = std::env::temp_dir().join(format!("gk_mixed_export_{}.json", std::process::id()));
+        let _ = update(&mut context, Message::GkCalibrationExportPicked(Some(path.clone())));
+        let source = std::fs::read_to_string(&path).unwrap();
+        let (imported, background, marker_free, gk) = load_tracking_profile(&source).unwrap();
+        assert!(gk && marker_free == Some(true) && background.is_some());
+        for (magnet, size) in imported.magnets.iter().zip(sizes) {
+            assert_eq!(magnet.diameter_mm, size.diameter_mm);
+            assert_eq!(magnet.thickness_mm, size.thickness_mm);
+        }
+        let _ = update(&mut context, Message::RigidProfilePicked(Some(path.clone())));
+        std::fs::remove_file(path).unwrap();
+        let _ = update(&mut context, Message::ReceivedBoardPresence(BoardPresence {
+            board_mask: 0b111, sensor_masks: [0xffff; 3],
+        }));
+        let mut dispatched = None;
+        for cycle in 0..2 {
+            for board_id in 0..3 {
+                let mut frame = BoardFrame {
+                    board_id, frame_id: cycle, sensor_mask: 0xffff,
+                    base_time_us: 100_000 + u64::from(cycle) * 30_000 + u64::from(board_id),
+                    ..Default::default()
+                };
+                for (sample, field) in frame.samples.iter_mut().zip(raw[board_id as usize]) {
+                    sample.bx_ut = (1000.0 * field[0]) as f32;
+                    sample.by_ut = (1000.0 * field[1]) as f32;
+                    sample.bz_ut = (1000.0 * field[2]) as f32;
+                }
+                dispatched = context.rigid_fit.receive_frame(&frame, true).or(dispatched);
+            }
+        }
+        let completion = dispatched.expect("three synchronized marker-free boards").run();
+        let _ = update(&mut context, Message::RigidFitCompleted(completion));
+        let summary = context.rigid_fit.summary();
+        assert!(summary.result.is_some());
+        assert!(!summary.xyz_history.is_empty() && !summary.rotation_history.is_empty());
+        assert!(summary.hdmm_history.is_empty());
+
+        // Both fits are invalidated again when dimensions change.
+        let _ = update(&mut context, Message::SelectMagnetSize(0, MagnetSizeChoice::Small));
+        let _ = update(&mut context, Message::ApplyMagnetDimensions);
+        assert!(!context.rigid_fit.enabled());
+        assert!(context.gk_calibration.calibrated_candidate.is_none());
+        assert!(context.gk_calibration.reference.is_none());
+        assert!(context.gk_calibration.background.is_some());
+        assert!(context.gk_calibration.cad_mapping_approved);
+    }
+
+    #[test]
     fn mapping_details_are_optional_and_cannot_approve_without_valid_ct() {
         let mut context=Context::default();
         let _=update(&mut context,Message::ToggleCadMappingDetails);
@@ -4185,8 +4537,9 @@ mod tracking_mode_ui_tests {
         // The invalid/current status must live in the RIGHT-HAND
         // rigid-motion column, directly after its rotation chart—not
         // above the full-width plot row where it was hard to see.
+        assert!(source.contains("if rigid.hdmm_point_ready && !context.marker_free_stage"));
         let rigid_section_end = source[rigid_heading..].find(
-            "].spacing(9).width(Length::Fill);"
+            "if context.dashboard_tab == DashboardTab::LiveTracking"
         ).expect("rigid column end") + rigid_heading;
         let rigid_column = &source[rigid_heading..rigid_section_end];
         let invalid_banner = rigid_column.find(

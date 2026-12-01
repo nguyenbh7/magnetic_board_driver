@@ -37,6 +37,32 @@ In the new **OFFLINE REPLAY** panel near the top:
 - Changing the output gain/resolution UI without applying does not change historical data or digital guide levels. **An MLXBF002 file does not contain full per-chip on-chip register snapshots**, so replay resets MLX range provenance to **UNVERIFIED** and displays the deliberately conservative nominal gain7/res0 dotted guides. This may be different from the actual acquisition hardware settings and is NOT proof of analog non-saturation.
 - With or without replay, a field step/range warning is an operator aid, not proof of digital wrapping or sensor saturation; the production pose fitter retains its existing QC rather than silently unwrapping data.
 
+## Marker-free rotational stage and magnet dimensions
+
+In **Live Tracking**, select **Marker-free rotational stage** for a run
+without a BB or optical sticker. Import CBCT and review sensor mapping as
+usual. The marker-free dashboard shows translation and rotation, alongside
+the raw traces and logging controls. The HDMM monitor appears when a marker
+point has been configured in a marker-enabled setup.
+
+Use **GK magnet dimensions** to select a size for Patient Left, Patient
+Right and Top of Head, then **Apply magnet dimensions**. Defaults are
+small/small/large. Small is Ø7.9375 × 3.175 mm and large is
+Ø7.9375 × 6.35 mm. Custom takes positive diameter and thickness in mm.
+An applied change disables the old fits and requires a new stationary
+reference and magnetic calibration. The CT, approved mapping and measured
+background remain available.
+
+**Save calibration data** records the dimensions in anatomical order and
+in the calibrated profile. In GUI replay, load the MLXBF002 recording,
+then choose **Load calibration profile or export** and provide its
+matching saved calibration JSON. The profile restores the dimensions
+and optional measured background. The standalone stage replay accepts
+mixed dimensions with profile ID **gk_operator_dimensions_v1** and a
+three-entry **magnet_dimensions_left_right_superior_mm** array, each entry
+containing **diameter_mm** and **thickness_mm**. The existing pinned
+historical and all-thin profiles retain their specified dimensions.
+
 ## Advisory range and latched raw-step fault
 
 The latest fields from all sensors drive the 65% caution and 80% back-off

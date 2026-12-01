@@ -57,6 +57,31 @@ pub struct RigidBoard {
     pub sensor_gains: Option<Vec<f64>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+pub struct MagnetDimensions {
+    pub diameter_mm: f64,
+    pub thickness_mm: f64,
+}
+
+impl MagnetDimensions {
+    pub const SMALL: Self = Self { diameter_mm: 7.9375, thickness_mm: 3.175 };
+    pub const LARGE: Self = Self { diameter_mm: 7.9375, thickness_mm: 6.35 };
+    // Profile order is anatomical, distinct from firmware board order.
+    pub const GK_DEFAULT: [Self; 3] = [Self::SMALL, Self::SMALL, Self::LARGE];
+
+    pub fn valid(self) -> bool {
+        [self.diameter_mm, self.thickness_mm].iter().all(|v| v.is_finite() && *v > 0.0)
+            && self.diameter_mm.powi(2).mul_add(self.thickness_mm, 0.0).is_finite()
+    }
+
+    pub fn moment_norm_app(self) -> f64 {
+        // Existing dipole prior: 1.48 T nominal remanence and cylindrical volume.
+        let radius_m = self.diameter_mm * 0.5e-3;
+        let volume_m3 = std::f64::consts::PI * radius_m.powi(2) * self.thickness_mm * 1e-3;
+        1e5 * 1.48 * volume_m3 / (4.0 * std::f64::consts::PI * 1e-7)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RigidMagnet {
     /// Baseline center and signed axis in the same coordinate frame as sensors.

@@ -1,3 +1,4 @@
+use crate::rigid_fit::MagnetDimensions;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
@@ -9,6 +10,8 @@ const MOMENT_NORM_PRIOR_WEIGHT_MT: f64 = 0.25;
 
 #[derive(Debug, Clone, Default)]
 pub struct BoardLiveFits {
+    gk_magnets: Option<[(MagnetDimensions, f64); 3]>,
+    gk_background: Option<[[[f64; 3]; 16]; 3]>,
     boards: BTreeMap<u16, BoardLiveFitState>,
     presence: BoardPresence,
     // Keep complete frames/background snapshots in both UI modes,
@@ -35,6 +38,7 @@ pub struct BoardLiveFitState {
     displacement_history: VecDeque<DisplacementPoint>,
 
     magnet_preset: MagnetPreset,
+    gk_magnet: Option<(MagnetDimensions, f64)>,
     magnet_effective_scale: f64,
     use_known_magnet_prior: bool,
     fit_in_progress: bool,
@@ -63,6 +67,7 @@ impl Default for BoardLiveFitState {
             displacement_history: VecDeque::new(),
 
             magnet_preset: MagnetPreset::ThickD54N52,
+            gk_magnet: None,
             magnet_effective_scale: 1.0,
             use_known_magnet_prior: true,
             fit_in_progress: false,
@@ -214,6 +219,42 @@ impl Default for MagnetPreset {
 }
 
 impl BoardLiveFits {
+    /// Anatomical profile order left/right/superior maps to receiver IDs 1/2/0.
+    pub fn set_gk_magnets(&mut self, sizes: [MagnetDimensions; 3], strengths_mt: [f64; 3]) {
+        self.gk_magnets = Some([2, 0, 1].map(|i| (sizes[i], strengths_mt[i].abs() / 1480.0)));
+        for (&id, board) in &mut self.boards {
+            board.set_gk_magnet(self.gk_magnets.and_then(|m| m.get(id as usize).copied()));
+        }
+    }
+
+    pub fn set_gk_background(&mut self, background: Option<[[[f64; 3]; 16]; 3]>) {
+        self.gk_background = background;
+        for (&id, board) in &mut self.boards {
+            let raw = self.gk_background.as_ref().and_then(|fields| fields.get(id as usize));
+            board.replace_background(raw.map(background_from_snapshot));
+        }
+    }
+
+    pub fn clear_gk_magnets(&mut self) {
+        self.gk_magnets = None;
+        if self.gk_background.is_some() { self.set_gk_background(None); }
+        for board in self.boards.values_mut() { board.set_gk_magnet(None); }
+    }
+
+    pub fn reset_for_replay(&mut self) {
+        for board in self.boards.values_mut() {
+            *board = BoardLiveFitState {
+                background: board.background.take(),
+                gk_magnet: board.gk_magnet,
+                magnet_preset: board.magnet_preset,
+                magnet_effective_scale: board.magnet_effective_scale,
+                calibrated_moment_norm: board.calibrated_moment_norm,
+                fit_generation: board.fit_generation.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+    }
+
     pub fn fit_enabled(&self) -> bool { self.fit_enabled }
 
     pub fn set_fit_enabled(&mut self, enabled: bool) {
@@ -237,10 +278,7 @@ impl BoardLiveFits {
     pub fn apply_background_snapshot(&mut self, raw_mt: &[[[f64; 3]; 16]; 3]) {
         for (id, frame) in raw_mt.iter().enumerate() {
             if let Some(board) = self.boards.get_mut(&(id as u16)) {
-                let background = frame.iter().enumerate()
-                    .map(|(index, field)| (index as u8, *field))
-                    .collect::<BTreeMap<_, _>>();
-                board.set_background(background);
+                board.set_background(background_from_snapshot(frame));
             }
         }
     }
@@ -256,7 +294,11 @@ impl BoardLiveFits {
 
         for board_index in 0..self.presence.sensor_masks.len() {
             if self.presence.board_mask & (1u8 << board_index) != 0 {
-                self.boards.entry(board_index as u16).or_default();
+                let board = self.boards.entry(board_index as u16).or_insert_with(|| BoardLiveFitState {
+                    background: self.gk_background.as_ref().map(|fields| background_from_snapshot(&fields[board_index])),
+                    ..Default::default()
+                });
+                board.set_gk_magnet(self.gk_magnets.and_then(|m| m.get(board_index).copied()));
             }
         }
 
@@ -335,10 +377,11 @@ impl BoardLiveFits {
                 is_calibrated: board.calibrated_moment_norm.is_some(),
                 has_background: board.background.is_some(),
                 magnet_preset: board.magnet_preset,
+                gk_dimensions: board.gk_magnet.map(|(size, _)| size),
                 magnet_effective_scale: board.magnet_effective_scale,
                 use_known_magnet_prior: board.use_known_magnet_prior,
                 target_moment_norm: if board.use_known_magnet_prior {
-                    Some(board.magnet_preset.moment_norm_app() * board.magnet_effective_scale)
+                    Some(board.nominal_moment() * board.magnet_effective_scale)
                 } else {
                     board.calibrated_moment_norm
                 },
@@ -386,6 +429,7 @@ impl BoardLiveFits {
     }
     pub fn set_board_magnet_preset(&mut self, board_id: u16, preset: MagnetPreset) {
         if let Some(board) = self.boards.get_mut(&board_id) {
+            if board.gk_magnet.is_some() { return; }
             board.magnet_preset = preset;
             board.magnet_effective_scale = 1.0;
             board.calibrated_moment_norm = None;
@@ -406,6 +450,7 @@ pub struct BoardFitSummary {
     pub is_calibrated: bool,
     pub has_background: bool,
     pub magnet_preset: MagnetPreset,
+    pub gk_dimensions: Option<MagnetDimensions>,
     pub magnet_effective_scale: f64,
     pub use_known_magnet_prior: bool,
     pub target_moment_norm: Option<f64>,
@@ -418,7 +463,27 @@ pub struct BoardFitSummary {
     pub completed_fit_count: u64,
     pub last_fit_duration_ms: Option<f64>,
 }
+fn background_from_snapshot(fields: &[[f64; 3]; 16]) -> BTreeMap<u8, [f64; 3]> {
+    fields.iter().enumerate().map(|(index, field)| (index as u8, *field)).collect()
+}
+
 impl BoardLiveFitState {
+    fn set_gk_magnet(&mut self, magnet: Option<(MagnetDimensions, f64)>) {
+        if self.gk_magnet == magnet { return; }
+        self.gk_magnet = magnet;
+        self.magnet_effective_scale = magnet.map_or(1.0, |(_, strength)| strength);
+        self.calibrated_moment_norm = None;
+        self.fit_generation = self.fit_generation.wrapping_add(1);
+        self.fit_in_progress = false;
+        self.result = None;
+        self.reset_displacement();
+    }
+
+    fn nominal_moment(&self) -> f64 {
+        self.gk_magnet.map_or_else(|| self.magnet_preset.moment_norm_app(),
+                                   |(size, _)| size.moment_norm_app())
+    }
+
     fn update_from_completed_frame(&mut self, frame: CompletedBoardFrame, fit_enabled: bool) -> Option<FitJob> {
         let frame_mid_time_us =
             frame.frame_start_time_us
@@ -477,7 +542,7 @@ impl BoardLiveFitState {
         }
 
         let target_moment_norm = if self.use_known_magnet_prior {
-            Some(self.magnet_preset.moment_norm_app() * self.magnet_effective_scale)
+            Some(self.nominal_moment() * self.magnet_effective_scale)
         } else {
             self.calibrated_moment_norm
         };
@@ -583,7 +648,7 @@ impl BoardLiveFitState {
         }
 
         if self.use_known_magnet_prior {
-            let model_moment_norm = self.magnet_preset.moment_norm_app();
+            let model_moment_norm = self.nominal_moment();
 
             if model_moment_norm.is_finite() && model_moment_norm > 1.0e-12 {
                 self.magnet_effective_scale = result.moment_norm / model_moment_norm;
@@ -614,7 +679,11 @@ impl BoardLiveFitState {
     }
 
     fn set_background(&mut self, background: BTreeMap<u8, [f64; 3]>) {
-        self.background = Some(background);
+        self.replace_background(Some(background));
+    }
+
+    fn replace_background(&mut self, background: Option<BTreeMap<u8, [f64; 3]>>) {
+        self.background = background;
 
         // Existing calibration and displacement zero are no longer valid
         // because the field model changed from raw to background-subtracted.
@@ -1029,6 +1098,25 @@ fn determinant_3x3(a: [[f64; 3]; 3]) -> f64 {
 #[cfg(test)]
 mod ui_background_tests {
     use super::*;
+
+    #[test]
+    fn gk_dimensions_and_strengths_follow_firmware_receiver_order_after_restart() {
+        let mut live = BoardLiveFits::default();
+        let custom = MagnetDimensions { diameter_mm: 8.5, thickness_mm: 4.2 };
+        live.set_gk_magnets([MagnetDimensions::LARGE, MagnetDimensions::SMALL, custom],
+                            [1480., -740., 1480.]);
+        live.set_gk_background(Some([[[0.001, 0.002, 0.003]; 16]; 3]));
+        live.set_presence(BoardPresence { board_mask: 7, sensor_masks: [0xffff; 3] });
+        live.reset_for_replay();
+        let expected = [(custom, 1.), (MagnetDimensions::LARGE, 1.), (MagnetDimensions::SMALL, 0.5)];
+        for (board, (size, scale)) in live.board_summaries().iter().zip(expected) {
+            assert!(board.has_background);
+            assert_eq!(board.gk_dimensions, Some(size));
+            assert_eq!(board.target_moment_norm, Some(size.moment_norm_app() * scale));
+        }
+        live.set_gk_background(None);
+        assert!(live.board_summaries().iter().all(|board| !board.has_background));
+    }
 
     #[test]
     fn one_a1_snapshot_populates_all_three_board_backgrounds() {

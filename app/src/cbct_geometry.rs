@@ -834,25 +834,25 @@ impl CbctGeometry {
     /// Magnetic remanences here are placeholders; callers MUST fit them from
     /// current background-subtracted stationary measurements before activation.
     pub fn experimental_candidate_profile(&self) -> Result<crate::rigid_fit::RigidProfile, String> {
-        self.experimental_candidate_profile_internal(false, 6.35)
+        self.experimental_profile_with_dimensions(false, crate::rigid_fit::MagnetDimensions::GK_DEFAULT)
     }
 
-    /// Must ONLY be invoked after the app's explicit CAD-mapping approval.
     pub fn experimental_candidate_profile_with_reviewed_cad(&self)
-        -> Result<crate::rigid_fit::RigidProfile,String> {
-        self.experimental_candidate_profile_internal(true, 6.35)
+        -> Result<crate::rigid_fit::RigidProfile, String> {
+        self.experimental_profile_with_dimensions(true, crate::rigid_fit::MagnetDimensions::GK_DEFAULT)
     }
 
-    /// Explicit Nov12 research geometry: operator confirmed all magnets are
-    /// 5/16 x 1/8 inch. This does not approve a live profile, magnetization
-    /// direction, grade, strength or CT-to-firmware mapping.
     pub fn experimental_nov12_all_thin_profile_with_reviewed_cad(&self)
-        -> Result<crate::rigid_fit::RigidProfile,String> {
-        self.experimental_candidate_profile_internal(true, 3.175)
+        -> Result<crate::rigid_fit::RigidProfile, String> {
+        self.experimental_profile_with_dimensions(true, [crate::rigid_fit::MagnetDimensions::SMALL; 3])
     }
 
-    fn experimental_candidate_profile_internal(&self, allow_reviewed_cad: bool, superior_thickness: f64)
-        -> Result<crate::rigid_fit::RigidProfile,String> {
+    pub fn experimental_profile_with_dimensions(
+        &self, allow_reviewed_cad: bool, dimensions: [crate::rigid_fit::MagnetDimensions; 3],
+    ) -> Result<crate::rigid_fit::RigidProfile, String> {
+        if !dimensions.iter().all(|d| d.valid()) {
+            return Err("Magnet diameter and thickness must be finite positive millimetres".into());
+        }
         use crate::rigid_fit::{RigidBoard, RigidMagnet, RigidProfile};
         let reg=self.register_ct_boards_v2_internal(allow_reviewed_cad)?;
         let boards=reg.into_iter().map(|b|RigidBoard {
@@ -862,20 +862,13 @@ impl CbctGeometry {
             background_mt:[0.0;3],
             sensor_gains:None,
         }).collect::<Vec<_>>();
-        // Historical profile keeps its original thick-superior assumption.
-        // The explicit Nov12 research profile uses operator-confirmed all-thin
-        // dimensions. Never infer another acquisition's hardware from Nov12.
         let mut magnets=Vec::with_capacity(3);
-        for (name, thickness) in [
-            ("magnet_left",3.175_f64),
-            ("magnet_right",3.175_f64),
-            ("magnet_superior",superior_thickness)
-        ] {
+        for (name, size) in ["magnet_left", "magnet_right", "magnet_superior"].into_iter().zip(dimensions) {
             let m=self.magnets.iter().find(|m|m.name==name)
                 .ok_or_else(||format!("Missing magnet {name}"))?;
             magnets.push(RigidMagnet {
                 center_mm:m.center_lps_mm, axis:m.unsigned_axis_lps,
-                diameter_mm:7.9375, thickness_mm:thickness,
+                diameter_mm:size.diameter_mm, thickness_mm:size.thickness_mm,
                 remanence_mt:1.0,
             });
         }

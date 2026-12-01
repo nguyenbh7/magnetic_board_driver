@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::cbct_geometry::CbctGeometry;
 use crate::rigid_fit::{
     fit_magnet_strengths_masked, fit_strengths_with_board_offsets_masked, RigidLiveFit,
-    RigidProfile,
+    MagnetDimensions, RigidProfile,
 };
 
 pub const INPUT_FORMAT: &str = "gk_stage_offline_replay_input_v1";
@@ -30,6 +30,7 @@ pub const POSES_FORMAT: &str = "gk_controlled_signed_stage_frozen_poses_v1";
 pub const PROFILE_ALL_THIN: &str = "gk_all_thin_7.9375x3.175_research_v1";
 /// Historical 6.35 mm superior magnet; selectable only as an explicit control.
 pub const PROFILE_HISTORICAL: &str = "gk_historical_thick_superior_7.9375x6.35_v1";
+const PROFILE_OPERATOR_DIMENSIONS: &str = "gk_operator_dimensions_v1";
 const FIT_STRIDE: u32 = 10;
 const MIN_ACCEPTED_FOR_SCORER: usize = 16;
 const GAP_FACTOR: f64 = 3.0;
@@ -52,6 +53,8 @@ struct ReplayInput {
     profile_id: String,
     cad_mapping_reviewed_by_operator: bool,
     magnet_dimensions_operator_confirmed: bool,
+    #[serde(default)]
+    magnet_dimensions_left_right_superior_mm: Option<[MagnetDimensions; 3]>,
     ct_detector_json_path: String,
     ct_detector_sha256: String,
     clock_basis: String,
@@ -107,7 +110,15 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
-fn select_profile(geometry: &CbctGeometry, id: &str) -> Result<RigidProfile, String> {
+fn select_profile(geometry: &CbctGeometry, id: &str, sizes: Option<[MagnetDimensions; 3]>)
+    -> Result<RigidProfile, String> {
+    if id == PROFILE_OPERATOR_DIMENSIONS {
+        let sizes = sizes.ok_or("Operator-dimensions profile requires left/right/superior dimensions")?;
+        return geometry.experimental_profile_with_dimensions(true, sizes);
+    }
+    if sizes.is_some() {
+        return Err("Custom dimensions require the explicit gk_operator_dimensions_v1 profile".into());
+    }
     // Explicit selection only; there is deliberately NO default arm.
     let (profile, thickness) = match id {
         PROFILE_ALL_THIN => (geometry.experimental_nov12_all_thin_profile_with_reviewed_cad()?, [3.175; 3]),
@@ -180,7 +191,7 @@ pub fn replay(input_path: &Path, out_dir: &Path) -> Result<Outcome, String> {
         PathBuf::from(&data.ct_detector_json_path),
         PathBuf::from("stage-replay-no-qc-directory"),
     )?;
-    let mut profile = select_profile(&geometry, &data.profile_id)?;
+    let mut profile = select_profile(&geometry, &data.profile_id, data.magnet_dimensions_left_right_superior_mm)?;
     let masks = data.sensor_masks;
 
     // PRE-only calibration with the existing routines; frozen afterwards.
@@ -498,8 +509,13 @@ mod tests {
         let ct_path = dir.join("synthetic_ct_detector.json");
         std::fs::write(&ct_path, &ct_text).unwrap();
         let geometry = CbctGeometry::from_detector_json(&ct_text, ct_path.clone(), "qc".into()).unwrap();
-        // Synthetic TRUTH always uses the physically corrected all-thin geometry.
-        let mut truth = geometry.experimental_nov12_all_thin_profile_with_reviewed_cad().unwrap();
+        let mixed = [MagnetDimensions::LARGE, MagnetDimensions::SMALL,
+                     MagnetDimensions { diameter_mm: 8.5, thickness_mm: 4.2 }];
+        let mut truth = if profile_id == PROFILE_OPERATOR_DIMENSIONS {
+            geometry.experimental_profile_with_dimensions(true, mixed).unwrap()
+        } else {
+            geometry.experimental_nov12_all_thin_profile_with_reviewed_cad().unwrap()
+        };
         for (m, s) in truth.magnets.iter_mut().zip(TRUTH_STRENGTHS) { m.remanence_mt = s; }
         let origin = truth.origin_mm;
         let mut frames = Vec::new();
@@ -546,7 +562,7 @@ mod tests {
                 cal[b][i][a] = v[v.len() / 2] / 1000.0;
             }}
         }
-        let input = json!({
+        let mut input = json!({
             "format": INPUT_FORMAT, "profile_id": profile_id,
             "cad_mapping_reviewed_by_operator": true, "magnet_dimensions_operator_confirmed": true,
             "ct_detector_json_path": ct_path.to_string_lossy(),
@@ -557,6 +573,9 @@ mod tests {
             "calibration_background_raw_mt": Value::Null, "frames": frames,
             "provenance": {"note": "synthetic"},
         });
+        if profile_id == PROFILE_OPERATOR_DIMENSIONS {
+            input["magnet_dimensions_left_right_superior_mm"] = json!(mixed);
+        }
         Fixture { dir, ct_path, profile: truth, input }
     }
 
@@ -571,6 +590,21 @@ mod tests {
 
     fn read(dir: &Path, file: &str) -> Value {
         serde_json::from_str(&std::fs::read_to_string(dir.join(file)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn operator_dimension_replay_calibrates_explicit_mixed_sizes() {
+        let fx = build("mixed_sizes", PROFILE_OPERATOR_DIMENSIONS, CLEAN);
+        let (result, out) = run(&fx, &fx.input, "mixed").unwrap();
+        assert!(result.calibration_passed && result.accepted_poses > 16);
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join("solver_report.json")).unwrap()
+        ).unwrap();
+        assert_eq!(report["magnets_after_calibration"][2]["diameter_mm"], 8.5);
+        assert_eq!(report["magnets_after_calibration"][2]["thickness_mm"], 4.2);
+        let mut missing = fx.input.clone();
+        missing.as_object_mut().unwrap().remove("magnet_dimensions_left_right_superior_mm");
+        assert!(run(&fx, &missing, "missing").is_err());
     }
 
     #[test]
