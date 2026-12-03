@@ -265,11 +265,8 @@ async fn main(spawner: Spawner) {
     
     let context = Context {
         sensor_groups,
-        mlx_sensitivity: data_transfer::rpc::MlxSensitivityConfig {
-            gain: 0,
-            resolution: 0,
-            hall_conf: 0xC,
-        },
+        mlx_sensitivity: data_transfer::rpc::MLX_STARTUP,
+        mlx_verified: false,
         board_presence: data_transfer::rpc::BoardPresence::default(),
     };
 

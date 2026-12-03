@@ -15,6 +15,7 @@ use super::sensor::{Status, MLX90393};
 pub struct Sensor<I, P> {
     pub position: (f32, f32, f32),
     mlx: MLX90393<I, P>,
+    pub seen: bool,
 }
 
 #[derive(Debug, Format)]
@@ -53,10 +54,12 @@ impl<I: I2c, P: Wait> Sensor<I, Option<P>> {
             .set_sensitivity_registers_fast(gain, resolution, hall_conf)
             .await
     }
-    pub async fn read_sensitivity(&mut self) -> Option<(u8, u8, u8)> {
-        self.mlx.read_sensitivity_values().await
+    pub async fn read_config(&mut self, index: u8) -> rpc::MlxSensorConfig {
+        let result = self.mlx.read_config(index).await;
+        self.seen |= result.registers[0].is_some() || result.status == rpc::MlxRegisterStatus::SensorError;
+        result
     }
-    pub async fn read_timing(&mut self) -> super::sensor::MlxTimingReadback {
+    pub async fn read_timing(&mut self) -> Option<super::sensor::MlxTimingReadback> {
         self.mlx.read_timing_values().await
     }
     pub async fn new(address: u8, i2c: I, position: (f32, f32, f32)) -> Self
@@ -66,10 +69,14 @@ impl<I: I2c, P: Wait> Sensor<I, Option<P>> {
     }
 
     pub async fn from_mlx(mlx: MLX90393<I, Option<P>>, position: (f32, f32, f32)) -> Self {
-        let mut sensor = Self { mlx, position };
-        sensor.mlx.reset().await;
-        Timer::after_micros(500).await;
-        sensor.mlx.set_measurement_configuration().await;
+        let mut sensor = Self { mlx, position, seen: false };
+        sensor.seen = sensor.is_present().await;
+        if sensor.seen {
+            sensor.mlx.reset().await;
+            Timer::after_micros(500).await;
+            let wanted = rpc::MLX_STARTUP;
+            let _ = sensor.set_sensitivity(wanted.gain, wanted.resolution, wanted.hall_conf).await;
+        }
         //sensor.mlx.set_burst::<true, true, true, true>().await;
         sensor
     }
@@ -115,10 +122,8 @@ impl<I: I2c, P: Wait> Sensor<I, Option<P>> {
         message.ok_or(())
     }
 
-    pub async fn trigger_xyz_t(&mut self) {
-        self.mlx
-            .set_single_measurmenet::<true, true, true, true>()
-            .await;
+    pub async fn trigger_xyz_t(&mut self) -> bool {
+        self.mlx.set_sm::<true, true, true, true>().await
     }
 
     pub fn predicted_xyz_t_time_us(&self) -> Option<u64> {
@@ -256,8 +261,7 @@ impl<I: I2c, P: Wait, const N: usize> SensorGroup<I, Option<P>, N> {
 
     pub async fn trigger_measurement(&mut self, index: usize) -> Result<(), ()> {
         let sensor = self.sensors.get_mut(index).ok_or(())?;
-        sensor.trigger_xyz_t().await;
-        Ok(())
+        sensor.trigger_xyz_t().await.then_some(()).ok_or(())
     }
 
     pub fn predicted_measurement_time_us(&self, index: usize) -> Option<u64> {

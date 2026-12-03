@@ -64,7 +64,7 @@ use data_transfer::{
         BoardPresence,
         MAX_SENSOR_BOARDS,
         SENSOR_POSITIONS_MM,
-        GetMlxSensitivity,
+        GetMlxBoardConfig, GetFirmwareVersion, MlxBoardConfig, MlxRegisterStatus,
         SetMlxSensitivity,
         MlxSensitivityConfig,
         MlxSensitivityStatus,
@@ -197,7 +197,7 @@ enum Message {
     SelectWideMlxRangePreset,
     GetMlxSensitivity,
     SetMlxSensitivity,
-    ReceivedMlxSensitivity(MlxSensitivityStatus),
+    ReceivedMlxHardware(u64, bool, Result<(MlxHardware, bool), String>),
     GetMlxTiming,
     ReceivedMlxTiming(MlxTimingStatus),
     UiScaleIncrease,
@@ -445,6 +445,10 @@ struct Context {
     mlx_resolution: String,
     mlx_hall_conf: String,
     mlx_status: Option<MlxSensitivityStatus>,
+    mlx_hardware: Option<MlxHardware>,
+    mlx_diagnostic: String,
+    mlx_session: u64,
+    mlx_pending: bool,
     mlx_timing_status: Option<MlxTimingStatus>,
     ui_scale_steps: i8,
     logged_bytes: u64,
@@ -544,6 +548,79 @@ struct LiveHallRangeModel {
     provenance: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct MlxHardware {
+    firmware: String,
+    boards: Vec<MlxBoardConfig>,
+}
+
+impl MlxHardware {
+    fn uniform(&self) -> Option<MlxSensitivityStatus> {
+        let mut uniform = None;
+        for board in &self.boards {
+            if board.busy { return None; }
+            for sensor in &board.sensors {
+                if board.present_mask & (1 << sensor.index) == 0 { continue; }
+                let [x, y, z] = sensor.resolution()?;
+                if sensor.status != MlxRegisterStatus::Verified || x != y || y != z {
+                    return None;
+                }
+                let status = MlxSensitivityStatus {
+                    ok: true, gain: sensor.gain()?, resolution: x, hall_conf: sensor.hall_conf()?,
+                };
+                let identity = (status.gain, status.resolution, status.hall_conf, sensor.temperature_compensation()?);
+                if uniform.as_ref().is_some_and(|(first, _)| *first != identity) {
+                    return None;
+                }
+                uniform = Some((identity, status));
+            }
+        }
+        uniform.map(|(_, status)| status)
+    }
+
+    fn metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "format": "MLXBF002 settings sidecar v1",
+            "desktop": option_env!("HE_BUILD_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            "hardware": self,
+        })
+    }
+}
+
+async fn read_mlx_hardware(client: HostClient<WireError>) -> Result<MlxHardware, String> {
+    async_std::future::timeout(Duration::from_secs(5), async {
+        let version = client.send_resp::<GetFirmwareVersion>(&()).await.map_err(|e| format!("{e:?}"))?;
+        let firmware = String::from_utf8_lossy(&version).trim_end_matches('\0').to_owned();
+        let presence = client.send_resp::<GetBoardPresence>(&()).await.map_err(|e| format!("{e:?}"))?;
+        let mut boards = Vec::new();
+        for index in 0..presence.sensor_masks.len() {
+            let mut board = client.send_resp::<GetMlxBoardConfig>(&(index as u8)).await.map_err(|e| format!("{e:?}"))?;
+            if board.board_id != index as u16 || board.busy {
+                return Err(format!("Board {index} unavailable while the firmware is streaming"));
+            }
+            board.present_mask |= presence.sensor_masks[index];
+            boards.push(board);
+        }
+        Ok(MlxHardware { firmware, boards })
+    }).await.map_err(|_| "Timed out reading physical registers".to_owned())?
+}
+
+fn invalidate_mlx_calibration(context: &mut Context) {
+    context.rigid_fit.clear_background_for_new_port();
+    context.rigid_fit.invalidate_for_gk_calibration();
+    context.rigid_fit.reset_input_guard_for_new_acquisition();
+    context.live_fits = BoardLiveFits::default();
+    context.sensor_traces.reset_histories();
+    context.gk_calibration = GkCalibration::default();
+    context.gk_calibration.status = "MLX configuration changed or is unknown. Retake background and stationary calibration.".into();
+}
+
+fn mlx_sidecar_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut metadata = path.as_os_str().to_os_string();
+    metadata.push(".mlx.json");
+    metadata.into()
+}
+
 fn live_hall_range_model(context: &Context) -> LiveHallRangeModel {
     let configured = context.mlx_status.as_ref().filter(|s| s.ok)
         .and_then(|s| nominal_symmetric_mlx_half_ranges_mt(
@@ -558,7 +635,7 @@ fn live_hall_range_model(context: &Context) -> LiveHallRangeModel {
         digital_mt,
         advisory_mt,
         provenance: if configured.is_some() {
-            "CACHED MLX setting (NOT verified 48-chip registers)"
+            "Verified per-sensor MLX settings"
         } else {
             "UNVERIFIED conservative gain7/res0 reference; NOT actual chip settings"
         },
@@ -582,8 +659,8 @@ fn live_hall_trace_limit_caption(context: &Context) -> String {
 }
 
 /// Safety-oriented readout warning on the CURRENT frame of EVERY sensor,
-/// not just the manually selected trace. No claim about actual saturation:
-/// the GetMlxSensitivity RPC exposes a cached configuration, not 48-chip
+/// not just the manually selected trace. The guides describe nominal digital
+/// limits derived from verified register settings, not actual analog
 /// acquisition-time register readbacks.
 fn live_hall_range_status(context: &Context) -> String {
     let range = live_hall_range_model(context);
@@ -683,7 +760,7 @@ fn mlx_status_text(context: &Context) -> String {
             status.resolution,
             status.hall_conf,
         ),
-        None => "Current: not read yet".to_string(),
+        None => "Current: unknown or mixed".to_string(),
     }
 }
 
@@ -1097,16 +1174,19 @@ async fn get_single_value(board: u32, sensor: u32, client: HostClient<WireError>
     client.send_resp::<SingleFieldValue>(&args).await.unwrap()
 }
 
-async fn restart_field_stream(client: HostClient<WireError>) -> Result<(), String> {
+async fn restart_field_stream(client: HostClient<WireError>, expected: MlxHardware) -> Result<(), String> {
     // App restarts can leave the firmware's spawned stream task alive.
     // Always request termination first, allow the current acquisition/publish
     // cycle to drain, then start one fresh task.
-    let _ = client.send_resp::<StopFieldStream>(&()).await;
+    let _ = async_std::future::timeout(Duration::from_secs(3), client.send_resp::<StopFieldStream>(&())).await;
     async_std::task::sleep(Duration::from_millis(100)).await;
+    let actual = read_mlx_hardware(client.clone()).await?;
+    if actual != expected || actual.uniform().is_none() {
+        return Err("Hardware settings changed since verification. Read them again and recalibrate.".into());
+    }
 
-    client
-        .send_resp::<StartFieldStream>(&())
-        .await
+    async_std::future::timeout(Duration::from_secs(5), client.send_resp::<StartFieldStream>(&()))
+        .await.map_err(|_| "Timed out verifying firmware acquisition settings".to_owned())?
         .map_err(|err| format!("{err:?}"))
 }
 
@@ -1366,7 +1446,11 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             context.rigid_fit.reset_input_guard_for_new_acquisition();
             context.gk_calibration = GkCalibration::default();
             context.sensor_traces = SensorTraceState::default();
-            context.mlx_status = None; // old port's cached settings are not this device's
+            context.mlx_status = None;
+            context.mlx_session = context.mlx_session.wrapping_add(1);
+            context.mlx_hardware = None;
+            context.mlx_pending = false;
+            context.mlx_diagnostic.clear();
             context.hdmm_marker_coordinate_input.clear();
             context.hdmm_sticker_source_status.clear();
             context.clear_hdmm_ct_review();
@@ -2510,6 +2594,10 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 context.replay_notice = "Unload offline replay before starting the hardware field stream.".into();
                 return Task::none();
             }
+            if context.sensor_watcher.is_some() && (context.mlx_pending || context.mlx_status.is_none()) {
+                context.mlx_diagnostic = "Read and verify hardware settings before starting the live stream.".into();
+                return Task::none();
+            }
             context.rigid_fit.start_new_acquisition();
             context.sensor_traces.reset_histories();
             context.live_fits.set_fit_enabled(
@@ -2544,10 +2632,11 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             if let Some(sw) = &context.sensor_watcher {
                 let client = sw.get_client();
 
-                Task::perform(
-                    restart_field_stream(client),
-                    Message::FieldStreamStarted,
-                )
+                let Some(expected) = context.mlx_hardware.clone() else {
+                    context.stream_status = "idle".into();
+                    return Task::none();
+                };
+                Task::perform(restart_field_stream(client, expected), Message::FieldStreamStarted)
             } else {
                 Task::none()
             }
@@ -2558,7 +2647,11 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
         }
         Message::FieldStreamStarted(result) => {
             if let Err(err) = result {
-                context.stream_status = format!("start failed: {err}");
+                context.stream_status = "idle".into();
+                context.mlx_diagnostic = err.clone();
+                context.mlx_status = None;
+                context.mlx_hardware = None;
+                invalidate_mlx_calibration(context);
                 eprintln!("Failed to start field stream: {err}");
                 return Task::none();
             }
@@ -2679,6 +2772,21 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 context.log_notice="Select a NEW filename before starting logging.".into();
                 return Task::none();
             };
+            if context.sensor_watcher.is_some() {
+                let Some(hardware) = context.mlx_hardware.as_ref().filter(|_| context.mlx_status.is_some()) else {
+                    context.log_notice = "Read and verify hardware settings before recording.".into();
+                    return Task::none();
+                };
+                if !path.exists() {
+                    let metadata = mlx_sidecar_path(&path);
+                    let result = std::fs::OpenOptions::new().write(true).create_new(true).open(&metadata)
+                        .and_then(|file| serde_json::to_writer_pretty(file, &hardware.metadata()).map_err(std::io::Error::other));
+                    if let Err(error) = result {
+                        context.log_notice = format!("Cannot write configuration provenance: {error}");
+                        return Task::none();
+                    }
+                }
+            }
             // Atomic create_new protects against another application creating
             // the selected file between the file dialog and this click.
             match create_new_log(&path).and_then(|file| RawLogger::start(file, 8, context.log_ingress.clone())) {
@@ -2719,7 +2827,17 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             if let Some(path) = context.log_file_path.clone() {
-                match reopen_log_for_append(&path).and_then(|(file, bytes)| {
+                if context.sensor_watcher.is_some() {
+                let recorded = std::fs::read(mlx_sidecar_path(&path)).ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                if recorded.is_none() || context.mlx_status.is_none()
+                    || context.mlx_hardware.as_ref().map(MlxHardware::metadata) != recorded
+                {
+                    context.log_notice = "Recording configuration differs or is unknown. Select a new file.".into();
+                    return Task::none();
+                }
+            }
+            match reopen_log_for_append(&path).and_then(|(file, bytes)| {
                     RawLogger::start(file, bytes, context.log_ingress.clone()).map(|writer| (writer, bytes))
                 }) {
                     Ok((writer,bytes)) => {
@@ -2799,85 +2917,67 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         }
 
-        Message::GetMlxSensitivity => {
-            if context.offline_replay.is_some() { return Task::none(); }
-            if let Some(sw) = &context.sensor_watcher {
-                let client = sw.get_client();
-
-                Task::perform(
-                    async move {
-                        client
-                            .send_resp::<GetMlxSensitivity>(&())
-                            .await
-                            .unwrap()
-                    },
-                    Message::ReceivedMlxSensitivity,
-                )
-            } else {
-                Task::none()
-            }
-        }
-
-        Message::SetMlxSensitivity => {
-            if context.offline_replay.is_some() || context.replay_loading {
-                context.replay_notice = "Historical MLX settings cannot be changed via replay; hardware writes disabled.".into();
+        Message::GetMlxSensitivity | Message::SetMlxSensitivity => {
+            if context.offline_replay.is_some() || context.replay_loading
+                || context.stream_status != "idle" || context.file_writer.is_some() || context.mlx_pending
+            {
                 return Task::none();
             }
-            // Changing sensitivity mid-stream changes the physical field
-            // conversion and invalidates any stationary calibration.
-            if context.stream_status != "idle" || context.file_writer.is_some() {
+            let Some(sw) = &context.sensor_watcher else { return Task::none(); };
+            let client = sw.get_client();
+            let applying = matches!(message, Message::SetMlxSensitivity);
+            let wanted = MlxSensitivityConfig {
+                gain: context.mlx_gain.parse().unwrap_or(u8::MAX),
+                resolution: context.mlx_resolution.parse().unwrap_or(u8::MAX),
+                hall_conf: hall_conf_label_to_value(&context.mlx_hall_conf),
+            };
+            if applying && !wanted.valid() {
+                context.mlx_diagnostic = "Choose a supported gain, resolution and HALLCONF.".into();
                 return Task::none();
             }
-            if let Some(sw) = &context.sensor_watcher {
-                let gain = context.mlx_gain.parse::<u8>().unwrap_or(255);
-                let resolution = context.mlx_resolution.parse::<u8>().unwrap_or(255);
-                let hall_conf = hall_conf_label_to_value(&context.mlx_hall_conf);
-
-                let config = MlxSensitivityConfig {
-                    gain,
-                    resolution,
-                    hall_conf,
-                };
-
-                let client = sw.get_client();
-
-                Task::perform(
-                    async move {
-                        client
-                            .send_resp::<SetMlxSensitivity>(&config)
-                            .await
-                            .unwrap()
-                    },
-                    Message::ReceivedMlxSensitivity,
-                )
-            } else {
-                Task::none()
-            }
+            context.mlx_pending = true;
+            let session = context.mlx_session;
+            Task::perform(async move {
+                let result = async {
+                    if applying {
+                        let applied = async_std::future::timeout(Duration::from_secs(15), client.send_resp::<SetMlxSensitivity>(&wanted))
+                            .await.map_err(|_| "Timed out applying volatile configuration".to_owned())?
+                            .map_err(|e| format!("{e:?}"))?;
+                        let hardware = read_mlx_hardware(client).await?;
+                        let matching = hardware.uniform().is_some_and(|s| s.gain == wanted.gain
+                            && s.resolution == wanted.resolution && s.hall_conf == wanted.hall_conf);
+                        if !applied.ok || !matching {
+                            return Ok((hardware, false));
+                        }
+                        Ok((hardware, true))
+                    } else {
+                        read_mlx_hardware(client).await.map(|hardware| (hardware, true))
+                    }
+                }.await;
+                (session, applying, result)
+            }, |(session, applying, result)| Message::ReceivedMlxHardware(session, applying, result))
         }
-
-        Message::ReceivedMlxSensitivity(status) => {
-            if context.offline_replay.is_some() { return Task::none(); }
-            context.mlx_gain = status.gain.to_string();
-            context.mlx_resolution = status.resolution.to_string();
-            let changed=context.mlx_status.as_ref().is_none_or(|old|
-                old.gain!=status.gain || old.resolution!=status.resolution ||
-                old.hall_conf!=status.hall_conf);
-            context.mlx_hall_conf = hall_conf_value_to_label(status.hall_conf).to_string();
-            context.mlx_status = Some(status);
-            // A genuine settings change invalidates calibrated field/pose
-            // assumptions; read-only cached status does not.
-            if changed {
-                    // No old GK stationary model may be silently reused after
-                // an observed conversion-configuration change.
-                context.rigid_fit.invalidate_for_gk_calibration();
-                context.gk_calibration.calibrated_candidate = None;
-                context.gk_calibration.reference = None;
-                context.gk_calibration.background = None;
-                context.gk_calibration.pending_background = None;
-                context.gk_calibration.status =
-                    "MLX sensitivity changed or first read: prior Hall background/reference invalid. "
-                    .to_string()
-                    + "Retake no-magnet background and stationary calibration.";
+        Message::ReceivedMlxHardware(session, applying, result) => {
+            if session != context.mlx_session || context.offline_replay.is_some() {
+                return Task::none();
+            }
+            context.mlx_pending = false;
+            let previous = context.mlx_hardware.take();
+            context.mlx_status = None;
+            match result {
+                Ok((hardware, accepted)) => {
+                    context.mlx_status = accepted.then(|| hardware.uniform()).flatten();
+                    context.mlx_diagnostic = if context.mlx_status.is_some() {
+                        "All detected sensors verified.".into()
+                    } else {
+                        "Mixed, failed, or unverified configuration. Live tracking is blocked.".into()
+                    };
+                    context.mlx_hardware = Some(hardware);
+                }
+                Err(error) => context.mlx_diagnostic = format!("Hardware readback unavailable: {error}"),
+            }
+            if applying || previous != context.mlx_hardware || context.mlx_status.is_none() {
+                invalidate_mlx_calibration(context);
             }
             Task::none()
         }
@@ -4082,6 +4182,21 @@ fn view(context: &Context) -> Element<'_, Message> {
             row![
                 text("MLX90393 sensitivity"),
                 text(mlx_status_text),
+                text(&context.mlx_diagnostic),
+                text(context.mlx_hardware.as_ref().map(|hardware| {
+                    let mut lines = vec![format!("Firmware {}", hardware.firmware)];
+                    for board in &hardware.boards {
+                        lines.push(format!("Board {} · mask 0x{:04X}", board.board_id, board.present_mask));
+                        for sensor in &board.sensors {
+                            if board.present_mask & (1 << sensor.index) != 0 {
+                                lines.push(format!("  #{} 0x{:02X} · {:?} · gain {:?} · RES {:?} · HALLCONF {:?} · TC {:?} · registers {:04X?}",
+                                    sensor.index, sensor.address, sensor.status, sensor.gain(), sensor.resolution(),
+                                    sensor.hall_conf(), sensor.temperature_compensation(), sensor.registers));
+                            }
+                        }
+                    }
+                    lines.join("\n")
+                }).unwrap_or_default()),
                 button("Copy MLX status").on_press(Message::CopyMlxStatus),
             ]
             .spacing(16),
@@ -4134,7 +4249,7 @@ fn view(context: &Context) -> Element<'_, Message> {
             .spacing(8),
 
             row![
-                button("Read firmware cached setting").on_press(Message::GetMlxSensitivity),
+                button("Read hardware settings").on_press(Message::GetMlxSensitivity),
                 button("Read timing").on_press(Message::GetMlxTiming),
                 if (context.stream_status.is_empty() || context.stream_status == "idle")
                     && context.file_writer.is_none()
@@ -4460,8 +4575,37 @@ mod tracking_mode_ui_tests {
         assert!(context.rigid_fit.input_unreliable().is_none());
     }
 
+    fn fixture_mlx_hardware(gain: u8, resolution: u8) -> MlxHardware {
+        let wanted = MlxSensitivityConfig { gain, resolution, hall_conf: 0xC };
+        let (reg0, reg2) = wanted.volatile_words(0, 0);
+        let mut board = MlxBoardConfig { present_mask: 1, ..Default::default() };
+        board.sensors[0] = data_transfer::rpc::MlxSensorConfig {
+            address: 0x0C,
+            registers: [Some(reg0), Some(0), Some(reg2), Some(0)],
+            status: MlxRegisterStatus::Verified,
+            ..Default::default()
+        };
+        for (index, sensor) in board.sensors.iter_mut().enumerate() {
+            sensor.index = index as u8;
+        }
+        MlxHardware { firmware: "test".into(), boards: vec![board] }
+    }
+
     #[test]
-    fn dotted_trace_limits_follow_acknowledged_mlx_settings_not_unapplied_input() {
+    fn mixed_and_failed_readbacks_do_not_establish_a_range() {
+        let mut report = fixture_mlx_hardware(4, 0);
+        let mut other = fixture_mlx_hardware(7, 0).boards[0].sensors[0];
+        other.index = 1;
+        report.boards[0].present_mask = 3;
+        report.boards[0].sensors[1] = other;
+        assert!(report.uniform().is_none());
+        report.boards[0].sensors[1].status = MlxRegisterStatus::BusError;
+        assert!(report.uniform().is_none());
+        assert!(report.metadata()["hardware"]["boards"][0]["sensors"][1]["status"] == "BusError");
+    }
+
+    #[test]
+    fn dotted_trace_limits_follow_verified_settings_not_unapplied_input() {
         let mut context = Context::default();
         // Without a credible firmware status, both trace guides and the
         // all-48-sensor warning use the same conservative reference.
@@ -4476,33 +4620,25 @@ mod tracking_mode_ui_tests {
         assert_eq!(context.mlx_gain, "0");
         assert_eq!(live_hall_trace_guides(&context).advisory_mt, old.advisory_mt);
 
-        // The firmware replies successfully to an actual configuration
-        // operation (or returns its cached setting). This is still NOT a
-        // per-chip hardware register readback.
-        let _ = update(&mut context, Message::ReceivedMlxSensitivity(
-            MlxSensitivityStatus {ok: true, gain: 0, resolution: 1, hall_conf: 0xC}
-        ));
+        // The hardware snapshot verifies the settings used for conversion.
+        let _ = update(&mut context, Message::ReceivedMlxHardware(0, false, Ok((fixture_mlx_hardware(0, 1), true))));
         let wide = live_hall_range_model(&context);
         assert!((wide.digital_mt[0] - 49.217536).abs() < 1e-8);
         assert!((wide.digital_mt[2] - 79.29856).abs() < 1e-8);
         assert_eq!(wide.advisory_mt, [25.0, 25.0, 25.0]);
         assert_eq!(live_hall_trace_guides(&context).advisory_mt, wide.advisory_mt);
-        assert!(live_hall_trace_limit_caption(&context).contains("CACHED"));
+        assert!(live_hall_trace_limit_caption(&context).contains("Verified"));
 
         // New text-entry settings cannot silently change active guides.
         let _ = update(&mut context, Message::UpdateMlxGain("7".into()));
         assert_eq!(live_hall_range_model(&context).advisory_mt, wide.advisory_mt);
-        let _ = update(&mut context, Message::ReceivedMlxSensitivity(
-            MlxSensitivityStatus {ok: true, gain: 7, resolution: 1, hall_conf: 0xC}
-        ));
+        let _ = update(&mut context, Message::ReceivedMlxHardware(0, false, Ok((fixture_mlx_hardware(7, 1), true))));
         let changed = live_hall_range_model(&context);
         assert!((changed.advisory_mt[0] - 9.8304).abs() < 1e-8);
         assert!((changed.advisory_mt[1] - 9.8304).abs() < 1e-8);
         assert!((changed.advisory_mt[2] - 15.859712).abs() < 1e-8);
         // Unsupported RES2 is never displayed as a verified symmetric range.
-        let _ = update(&mut context, Message::ReceivedMlxSensitivity(
-            MlxSensitivityStatus {ok: true, gain: 7, resolution: 2, hall_conf: 0xC}
-        ));
+        let _ = update(&mut context, Message::ReceivedMlxHardware(0, false, Ok((fixture_mlx_hardware(7, 2), true))));
         assert_eq!(live_hall_range_model(&context).advisory_mt, old.advisory_mt);
         assert!(live_hall_trace_limit_caption(&context).contains("UNVERIFIED"));
     }

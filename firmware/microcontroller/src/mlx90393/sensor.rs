@@ -3,6 +3,7 @@
 use super::commands::{Command, RunCommand};
 use data_transfer::conversions::MagneticBits;
 use data_transfer::memory::{Register, TempRef};
+use data_transfer::rpc::{MlxRegisterStatus, MlxSensorConfig, MlxSensitivityConfig};
 
 use bitflags::bitflags;
 use data_transfer::conversions::MagneticField;
@@ -78,6 +79,20 @@ pub struct MLXSettings {
     temperature_conversion_time: u64,
 }
 
+impl MLXSettings {
+    fn same_configuration(self, other: Self) -> bool {
+        self.gain.as_u8() == other.gain.as_u8()
+            && self.hall_configuration.as_raw_u8() == other.hall_configuration.as_raw_u8()
+            && self.resolution.x.as_u8() == other.resolution.x.as_u8()
+            && self.resolution.y.as_u8() == other.resolution.y.as_u8()
+            && self.resolution.z.as_u8() == other.resolution.z.as_u8()
+            && matches!(self.temperature_compensation, TemperatureCompensation::Enabled)
+                == matches!(other.temperature_compensation, TemperatureCompensation::Enabled)
+            && self.magnetic_conversion_time == other.magnetic_conversion_time
+            && self.temperature_conversion_time == other.temperature_conversion_time
+    }
+}
+
 #[derive(Clone, Copy, Format)]
 pub struct MlxTimingReadback {
     pub register_02_msb: u8,
@@ -91,39 +106,66 @@ pub struct MlxTimingReadback {
 }
 
 impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
-    pub async fn write_register_raw(&mut self, location: u8, data: [u8; 2]) -> Status {
-        let command = Command::write_register(data, location);
-
-        // WR is not just a normal measurement read. Give the chip time to apply it.
-        let (status, _data) = self.run_command_with_wait(command, 20).await;
-        Timer::after_millis(50).await;
-
-        status
-    }
-
-    pub async fn read_sensitivity_values(&mut self) -> Option<(u8, u8, u8)> {
-        let reg0 = self.read_register::<0x00>().await;
-        let gain = reg0.gain().as_u8();
-        let hall_conf = reg0.hall_conf()?.as_raw_u8();
-
-        Timer::after_millis(20).await;
-
-        let reg2 = self.read_register::<0x02>().await;
-        let resolution = reg2.resolution();
-
-        let res_x = resolution.x.as_u8();
-        let res_y = resolution.y.as_u8();
-        let res_z = resolution.z.as_u8();
-
-        if res_x == res_y && res_y == res_z {
-            Some((gain, res_x, hall_conf))
-        } else {
-            None
+    async fn checked_register<const R: u8>(&mut self) -> Result<Register<R>, MlxRegisterStatus> {
+        let command = Command::read_register(R);
+        let mut reply = command.read_buffer();
+        self.i2c.write_read(self.address, &command.write_command(), &mut reply)
+            .await.map_err(|_| MlxRegisterStatus::BusError)?;
+        let [status, hi, lo] = reply;
+        if Status::from_u8(&status).error {
+            return Err(MlxRegisterStatus::SensorError);
         }
+        Ok(Register::new([hi, lo]))
     }
 
-    pub async fn read_timing_values(&mut self) -> MlxTimingReadback {
-        let reg2 = self.read_register::<0x02>().await;
+    async fn checked_write(&mut self, address: u8, value: u16) -> bool {
+        let command = Command::write_register(value.to_be_bytes(), address);
+        let mut reply = command.read_buffer();
+        if self.i2c.write(self.address, &command.write_command()).await.is_err() {
+            return false;
+        }
+        Timer::after_millis(20).await;
+        self.i2c.read(self.address, &mut reply).await.is_ok()
+            && !Status::from_u8(&reply[0]).error
+    }
+
+    async fn snapshot(&mut self, index: u8) -> MlxSensorConfig {
+        let mut result = MlxSensorConfig { index, address: self.address, ..Default::default() };
+        macro_rules! read {
+            ($slot:literal, $addr:literal) => {
+                match self.checked_register::<$addr>().await {
+                    Ok(r) => result.registers[$slot] = Some(u16::from_be_bytes(r.bytes())),
+                    Err(status) => {
+                        result.status = status;
+                        return result;
+                    }
+                }
+            };
+        }
+        read!(0, 0x00);
+        read!(1, 0x01);
+        read!(2, 0x02);
+        read!(3, 0x24);
+        result.status = if matches!(result.hall_conf(), Some(0 | 0xC)) {
+            MlxRegisterStatus::Verified
+        } else {
+            MlxRegisterStatus::Unsupported
+        };
+        result
+    }
+
+    pub async fn read_config(&mut self, index: u8) -> MlxSensorConfig {
+        let mut result = self.snapshot(index).await;
+        if result.status == MlxRegisterStatus::Verified && self.configuration_from(&result).is_none_or(|config| {
+            self.state.is_none_or(|state| !state.same_configuration(config))
+        }) {
+            result.status = MlxRegisterStatus::ConversionMismatch;
+        }
+        result
+    }
+
+    pub async fn read_timing_values(&mut self) -> Option<MlxTimingReadback> {
+        let reg2 = self.checked_register::<0x02>().await.ok()?;
         let [register_02_msb, register_02_lsb] = reg2.bytes();
         let magnetic_axis_conversion_time_us =
             reg2.magnetic_axis_conversion_time_micro();
@@ -136,7 +178,7 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
                 + temperature_conversion_time_us
                 + T_CONV_END_MICRO;
 
-        MlxTimingReadback {
+        Some(MlxTimingReadback {
             register_02_msb,
             register_02_lsb,
             osr: reg2.osr(),
@@ -145,7 +187,7 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
             magnetic_axis_conversion_time_us,
             temperature_conversion_time_us,
             xyz_t_single_measurement_time_us,
-        }
+        })
     }
 
     pub async fn probe(&mut self) -> bool {
@@ -162,142 +204,31 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
         }
     }
 
-    pub async fn set_sensitivity_registers(
-        &mut self,
-        gain: u8,
-        resolution: u8,
-        hall_conf: u8,
-    ) -> bool {
-        if gain > 7 || resolution > 3 || !matches!(hall_conf, 0x0 | 0xC) {
+    pub async fn set_sensitivity_registers(&mut self, gain: u8, resolution: u8, hall_conf: u8) -> bool {
+        let requested = MlxSensitivityConfig { gain, resolution, hall_conf };
+        if !requested.valid() {
             return false;
         }
-
-        for _attempt in 0..3 {
-            let _ = self.run_command(Command::exit()).await;
-            Timer::after_millis(10).await;
-
-            let mut reg0 = self.read_register::<0x00>().await.bytes();
-            reg0[1] = (reg0[1] & 0b1000_0000)
-                | ((gain & 0x07) << 4)
-                | (hall_conf & 0x0F);
-
-            let status0 = self.write_register_raw(0x00, reg0).await;
-            Timer::after_millis(20).await;
-
-            let mut reg2 = self.read_register::<0x02>().await.bytes();
-
-            reg2[1] = (reg2[1] & !0b1110_0000)
-                | ((resolution & 0x03) << 5)
-                | ((resolution & 0x01) << 7);
-
-            reg2[0] = (reg2[0] & !0b0000_0111)
-                | ((resolution & 0x03) << 1)
-                | ((resolution >> 1) & 0x01);
-
-            let status2 = self.write_register_raw(0x02, reg2).await;
-            Timer::after_millis(20).await;
-
-            let readback = self.read_sensitivity_values().await;
-            let readback_ok = matches!(
-                readback,
-                Some((read_gain, read_resolution, read_hall_conf))
-                    if read_gain == gain
-                        && read_resolution == resolution
-                        && read_hall_conf == hall_conf
-            );
-
-            if !status0.error && !status2.error && readback_ok {
-                self.update_cached_sensitivity(gain, resolution, hall_conf);
-                return self.state.is_some();
-            }
-
-            Timer::after_millis(50).await;
-        }
-
-        false
-    }
-
-
-    pub async fn write_register_raw_fast(&mut self, location: u8, data: [u8; 2]) -> Status {
-        let command = Command::write_register(data, location);
-
-        let (status, _data) = self.run_command_with_wait(command, 10).await;
-        Timer::after_millis(10).await;
-
-        status
-    }
-
-    pub async fn set_sensitivity_registers_fast(
-        &mut self,
-        gain: u8,
-        resolution: u8,
-        hall_conf: u8,
-    ) -> bool {
-        if gain > 7 || resolution > 3 || !matches!(hall_conf, 0x0 | 0xC) {
+        self.state = None;
+        let Ok(reg0) = self.checked_register::<0x00>().await else { return false };
+        let Ok(reg2) = self.checked_register::<0x02>().await else { return false };
+        let original0 = u16::from_be_bytes(reg0.bytes());
+        let original2 = u16::from_be_bytes(reg2.bytes());
+        let (word0, word2) = requested.volatile_words(original0, original2);
+        if (word0 != original0 && !self.checked_write(0x00, word0).await)
+            || (word2 != original2 && !self.checked_write(0x02, word2).await)
+        {
             return false;
         }
-
-        let _ = self.run_command(Command::exit()).await;
-        Timer::after_millis(5).await;
-
-        let mut reg0 = self.read_register::<0x00>().await.bytes();
-        reg0[1] = (reg0[1] & 0b1000_0000)
-            | ((gain & 0x07) << 4)
-            | (hall_conf & 0x0F);
-
-        let status0 = self.write_register_raw_fast(0x00, reg0).await;
-
-        let mut reg2 = self.read_register::<0x02>().await.bytes();
-
-        reg2[1] = (reg2[1] & !0b1110_0000)
-            | ((resolution & 0x03) << 5)
-            | ((resolution & 0x01) << 7);
-
-        reg2[0] = (reg2[0] & !0b0000_0111)
-            | ((resolution & 0x03) << 1)
-            | ((resolution >> 1) & 0x01);
-
-        let status2 = self.write_register_raw_fast(0x02, reg2).await;
-
-        if !status0.error && !status2.error {
-            self.update_cached_sensitivity(gain, resolution, hall_conf);
-            return self.state.is_some();
+        let actual = self.snapshot(0).await;
+        if actual.matches(&requested) && actual.registers[0] == Some(word0) && actual.registers[2] == Some(word2) {
+            self.state = self.configuration_from(&actual);
         }
-
-        false
+        self.state.is_some()
     }
 
-    fn update_cached_sensitivity(
-        &mut self,
-        gain: u8,
-        resolution: u8,
-        hall_conf: u8,
-    ) {
-        let Some(mut state) = self.state else {
-            return;
-        };
-
-        let Some(gain) = Self::gain_from_u8(gain) else {
-            return;
-        };
-
-        let Some(resolution) = Self::resolution_from_u8(resolution) else {
-            return;
-        };
-
-        let Some(hall_configuration) = Self::hall_conf_from_u8(hall_conf) else {
-            return;
-        };
-
-        state.gain = gain;
-        state.resolution = Res3D {
-            x: resolution,
-            y: resolution,
-            z: resolution,
-        };
-        state.hall_configuration = hall_configuration;
-
-        self.state = Some(state);
+    pub async fn set_sensitivity_registers_fast(&mut self, gain: u8, resolution: u8, hall_conf: u8) -> bool {
+        self.set_sensitivity_registers(gain, resolution, hall_conf).await
     }
 
     pub fn new(address: u8, interrupt: Option<P>, i2c: I) -> Self {
@@ -323,10 +254,9 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
 
         //let transaction = self.i2c.transaction(self.address, &mut operations).await;
 
-        let _transaction = self
-            .i2c
-            .write_read(self.address, &commands, &mut buffer)
-            .await;
+        if self.i2c.write_read(self.address, &commands, &mut buffer).await.is_err() {
+            buffer[0] = 0x10;
+        }
         let status = Status::from_u8(&buffer[0]);
         //debug!("{:#?}", status);
 
@@ -343,10 +273,14 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
     {
         let commands = command.write_command();
         let mut buffer = command.read_buffer();
-        let _ = self.i2c.write(self.address, &commands).await;
+        if self.i2c.write(self.address, &commands).await.is_err() {
+            buffer[0] = 0x10;
+            return (Status::from_u8(&buffer[0]), buffer);
+        }
         Timer::after_millis(millis).await;
-
-        let _ = self.i2c.read(self.address, &mut buffer).await;
+        if self.i2c.read(self.address, &mut buffer).await.is_err() {
+            buffer[0] = 0x10;
+        }
         let status = Status::from_u8(&buffer[0]);
         //debug!("Status: {:#?}", &status);
 
@@ -362,11 +296,15 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
         Timer::after_micros(2000).await;
     }
 
-    pub async fn set_sm<const X: bool, const Y: bool, const Z: bool, const TEMP: bool>(&mut self) {
-        //info!("Settings Mode to Single Measurement.");
-        let _ = self
-            .run_command(Command::single_measurement::<X, Y, Z, TEMP>())
-            .await;
+    pub async fn set_sm<const X: bool, const Y: bool, const Z: bool, const TEMP: bool>(&mut self) -> bool {
+        if self.state.is_none() {
+            return false;
+        }
+        let (status, _) = self.run_command(Command::single_measurement::<X, Y, Z, TEMP>()).await;
+        if status.error || status.rs {
+            self.state = None;
+        }
+        self.state.is_some()
     }
 
     pub async fn read_register<const R: u8>(&mut self) -> Register<R> {
@@ -384,33 +322,23 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
     }
 
     pub async fn get_measurement_configuration(&mut self) -> Option<MLXSettings> {
-        Timer::after_millis(20).await;
-        let data_bits = &self.read_register::<0x00>().await;
-        let gain = data_bits.gain();
-        let hall_configuration = data_bits.hall_conf()?;
-        Timer::after_millis(20).await;
+        let readback = self.snapshot(0).await;
+        self.configuration_from(&readback)
+    }
 
-        let data_bits = &self.read_register::<0x02>().await;
-        let resolution = data_bits.resolution();
-        let magnetic_conversion_time = data_bits.magnetic_axis_conversion_time_micro();
-        let temperature_conversion_time = data_bits.temperature_conversion_time_micro();
-        Timer::after_millis(20).await;
-
-        let data_bits = &self.read_register::<0x01>().await;
-        let temperature_compensation = data_bits.temperature_compensation();
-        Timer::after_millis(20).await;
-
-        let data_bits = &self.read_register::<0x24>().await;
-        let temp_ref = data_bits.temperature_reference();
-
+    fn configuration_from(&self, readback: &MlxSensorConfig) -> Option<MLXSettings> {
+        let r0 = Register::<0x00>::new(readback.registers[0]?.to_be_bytes());
+        let r1 = Register::<0x01>::new(readback.registers[1]?.to_be_bytes());
+        let r2 = Register::<0x02>::new(readback.registers[2]?.to_be_bytes());
+        let tref = readback.registers[3]?.to_be_bytes();
         Some(MLXSettings {
-            resolution,
-            gain,
-            hall_configuration,
-            temperature_compensation,
-            temp_ref,
-            magnetic_conversion_time,
-            temperature_conversion_time,
+            resolution: r2.resolution(),
+            gain: r0.gain(),
+            hall_configuration: r0.hall_conf()?,
+            temperature_compensation: r1.temperature_compensation(),
+            temp_ref: TempRef::from_u8_slice(&tref),
+            magnetic_conversion_time: r2.magnetic_axis_conversion_time_micro(),
+            temperature_conversion_time: r2.temperature_conversion_time_micro(),
         })
     }
 
@@ -684,7 +612,10 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
                 state.hall_configuration,
             )
         });
-        let field = if !status.error { field } else { None };
+        if status.error || status.rs {
+            self.state = None;
+            return (status, None);
+        }
 
         (status, field)
     }
@@ -713,7 +644,10 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
                 state.hall_configuration,
             )
         });
-        let field = if !status.error { field } else { None };
+        if status.error || status.rs {
+            self.state = None;
+            return (status, None);
+        }
         (status, field)
     }
 

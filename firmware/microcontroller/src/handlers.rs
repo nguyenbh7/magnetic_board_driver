@@ -11,6 +11,7 @@ use data_transfer::rpc::{
     MlxSensitivityConfig,
     MlxSensitivityStatus,
     MlxTimingStatus,
+    MlxBoardConfig,
     BoardPresence,
 };
 use embassy_executor;
@@ -33,10 +34,43 @@ pub fn get_mlx_sensitivity_handler(
     info!("get mlx sensitivity");
 
     MlxSensitivityStatus {
-        ok: true,
+        ok: context.mlx_verified,
         gain: context.mlx_sensitivity.gain,
         resolution: context.mlx_sensitivity.resolution,
         hall_conf: context.mlx_sensitivity.hall_conf,
+    }
+}
+
+pub fn get_firmware_version_handler(_: &mut Context, _: VarHeader, _: ()) -> [u8; 32] {
+    let mut out = [0; 32];
+    let version = option_env!("HE_BUILD_REVISION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let bytes = version.as_bytes();
+    let len = bytes.len().min(out.len());
+    out[..len].copy_from_slice(&bytes[..len]);
+    out
+}
+
+async fn read_board(group: &SensorGroupDefault) -> MlxBoardConfig {
+    let mut group = group.lock().await;
+    let mut result = MlxBoardConfig { board_id: group.board_id, ..Default::default() };
+    for (index, sensor) in group.sensors.iter_mut().enumerate() {
+        let config = sensor.read_config(index as u8).await;
+        if sensor.seen {
+            result.present_mask |= 1 << index;
+        }
+        result.sensors[index] = config;
+    }
+    result
+}
+
+pub async fn get_mlx_board_config_handler(context: &mut Context, _: VarHeader, index: u8) -> MlxBoardConfig {
+    if ACTIVE.load(Ordering::Acquire) {
+        return MlxBoardConfig { board_id: u16::from(index), busy: true, ..Default::default() };
+    }
+    if let Some(group) = context.sensor_groups.get(usize::from(index)) {
+        read_board(group).await
+    } else {
+        MlxBoardConfig { board_id: u16::MAX, ..Default::default() }
     }
 }
 
@@ -73,7 +107,9 @@ pub async fn get_mlx_timing_handler(
                 continue;
             }
 
-            let timing = group.sensors[sensor_index].read_timing().await;
+            let Some(timing) = group.sensors[sensor_index].read_timing().await else {
+                continue;
+            };
             return MlxTimingStatus {
                 ok: true,
                 board_id: group.board_id,
@@ -103,86 +139,24 @@ pub async fn set_mlx_sensitivity_handler(
 ) -> MlxSensitivityStatus {
     info!("set mlx sensitivity");
 
-    let valid =
-        rqst.gain <= 7
-        && rqst.resolution <= 3
-        && matches!(rqst.hall_conf, 0x0 | 0xC);
-
-    if !valid {
-        return MlxSensitivityStatus {
-            ok: false,
-            gain: rqst.gain,
-            resolution: rqst.resolution,
-            hall_conf: rqst.hall_conf,
-        };
+    if !rqst.valid() || ACTIVE.load(Ordering::Acquire) {
+        return MlxSensitivityStatus { ok: false, gain: rqst.gain, resolution: rqst.resolution, hall_conf: rqst.hall_conf };
     }
-
-    // Re-detect immediately before applying sensitivity so this works
-    // for whatever boards are actually connected now.
-    let presence = detect_board_presence_from_context(context).await;
-    context.board_presence = presence.clone();
-
-    let mut any_sensor = false;
-    let mut all_ok = true;
-    let mut representative_readback: Option<(u8, u8, u8)> = None;
-
-    for board_index in 0..N {
-        if presence.board_mask & (1u8 << board_index) == 0 {
-            continue;
-        }
-
-        let sensor_mask = presence.sensor_masks[board_index];
-        let mut group = context.sensor_groups[board_index].lock().await;
-
-        for sensor_index in 0..group.num_sensors() {
-            if sensor_mask & (1u16 << sensor_index) == 0 {
-                continue;
+    let mut any = false;
+    let mut ok = true;
+    for group in context.sensor_groups {
+        let before = read_board(group).await;
+        let mut lock = group.lock().await;
+        for (index, sensor) in lock.sensors.iter_mut().enumerate() {
+            if before.present_mask & (1 << index) != 0 {
+                any = true;
+                ok &= sensor.set_sensitivity(rqst.gain, rqst.resolution, rqst.hall_conf).await;
             }
-
-            any_sensor = true;
-
-            let sensor = &mut group.sensors[sensor_index];
-
-            let write_ok = sensor
-                .set_sensitivity(rqst.gain, rqst.resolution, rqst.hall_conf)
-                .await;
-
-            let readback = sensor.read_sensitivity().await;
-
-            if representative_readback.is_none() {
-                representative_readback = readback;
-            }
-
-            let readback_ok = matches!(
-                readback,
-                Some((read_gain, read_resolution, read_hall_conf))
-                    if read_gain == rqst.gain
-                        && read_resolution == rqst.resolution
-                        && read_hall_conf == rqst.hall_conf
-            );
-
-            all_ok = all_ok && write_ok && readback_ok;
         }
     }
-
-    let ok = any_sensor && all_ok;
-
-    if ok {
-        context.mlx_sensitivity = rqst.clone();
-    }
-
-    let readback = representative_readback.unwrap_or((
-        rqst.gain,
-        rqst.resolution,
-        rqst.hall_conf,
-    ));
-
-    MlxSensitivityStatus {
-        ok,
-        gain: readback.0,
-        resolution: readback.1,
-        hall_conf: readback.2,
-    }
+    context.mlx_verified = any && ok;
+    context.mlx_sensitivity = rqst;
+    get_mlx_sensitivity_handler(context, _header, ())
 }
 
 pub fn stop_stream(_context: &mut Context, _header: VarHeader, _rqst: ()) {
@@ -203,6 +177,14 @@ pub async fn single_request_handler(context: &mut Context, _header: VarHeader, r
 }
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct StreamLease;
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 
 
@@ -315,13 +297,28 @@ pub async fn stream_field(
     _rqst: (),
     sender: Sender<AppTx>,
 ) {
-    // A prior StopFieldStream may have been issued while no stream task was
-    // active. Every newly spawned stream owns a fresh run state.
+    ACTIVE.store(true, Ordering::Release);
+    let _lease = StreamLease;
     STOP.store(false, Ordering::Release);
-
     let mut seq = 0u8;
     let mut frame_ids = [0u32; N];
-
+    let mut presence = BoardPresence::default();
+    for (index, group) in context.sensor_groups.iter().enumerate() {
+        let config = read_board(group).await;
+        if config.present_mask != 0 {
+            if config.sensors.iter().enumerate().any(|(i, sensor)| {
+                config.present_mask & (1 << i) != 0 && !sensor.matches(&context.requested)
+            }) {
+                defmt::error!("Board {} configuration is unverified or mixed", index);
+                return;
+            }
+            presence.board_mask |= 1 << index;
+            presence.sensor_masks[index] = config.present_mask;
+        }
+    }
+    if presence.board_mask == 0 || STOP.load(Ordering::Acquire) {
+        return;
+    }
     if sender
         .reply::<StartFieldStream>(header.seq_no, &())
         .await
@@ -331,7 +328,6 @@ pub async fn stream_field(
         return;
     }
 
-    let presence = detect_board_presence_from_spawn(&context).await;
 
     info!(
         "Detected boards: mask={} sensor_masks={:?}",
@@ -370,8 +366,11 @@ pub async fn stream_field(
 
             let frame = &frames[board_index];
 
-            if frame.sensor_mask != 0
-                && sender
+            if frame.sensor_mask != presence.sensor_masks[board_index] {
+                defmt::error!("Board {} lost one or more configured sensors", board_index);
+                return;
+            }
+            if sender
                     .publish::<BoardFrameTopic>(seq.into(), frame)
                     .await
                     .is_err()
@@ -388,24 +387,6 @@ pub async fn stream_field(
 }
 
 async fn detect_board_presence_from_context(context: &mut Context) -> BoardPresence {
-    let mut presence = BoardPresence::default();
-
-    for board_index in 0..N {
-        let mut group = context.sensor_groups[board_index].lock().await;
-        let sensor_mask = group.detect_sensor_mask().await;
-        let present_count = sensor_mask.count_ones();
-
-        presence.sensor_masks[board_index] = sensor_mask;
-
-        if present_count >= BOARD_PRESENT_MIN_SENSORS {
-            presence.board_mask |= 1u8 << board_index;
-        }
-    }
-
-    presence
-}
-
-async fn detect_board_presence_from_spawn(context: &SpawnCtx) -> BoardPresence {
     let mut presence = BoardPresence::default();
 
     for board_index in 0..N {

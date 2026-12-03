@@ -7,6 +7,8 @@ use crate::handlers::{
     stream_field,
     stop_stream,
     get_mlx_sensitivity_handler,
+    get_mlx_board_config_handler,
+    get_firmware_version_handler,
     set_mlx_sensitivity_handler,
     get_mlx_timing_handler,
     get_board_presence_handler,
@@ -18,6 +20,8 @@ use data_transfer::rpc::{
     StartFieldStream,
     StopFieldStream,
     GetMlxSensitivity,
+    GetMlxBoardConfig,
+    GetFirmwareVersion,
     SetMlxSensitivity,
     GetMlxTiming,
     GetBoardPresence,
@@ -61,9 +65,11 @@ pub struct Context {
     pub sensor_groups: &'static [SensorGroupDefault; N],
     pub mlx_sensitivity: MlxSensitivityConfig,
     pub board_presence: BoardPresence,
+    pub mlx_verified: bool,
 }
 
 pub struct SpawnCtx {
+    pub requested: MlxSensitivityConfig,
     pub sensor_groups: &'static [SensorGroupDefault; N]
 }
 
@@ -71,6 +77,7 @@ impl SpawnContext for Context {
     type SpawnCtxt = SpawnCtx;
     fn spawn_ctxt(&mut self) -> Self::SpawnCtxt {
         SpawnCtx {
+            requested: self.mlx_sensitivity.clone(),
             sensor_groups: self.sensor_groups
         }
     }
@@ -127,6 +134,8 @@ define_dispatch! {
         | StopFieldStream           | blocking  | stop_stream                   |
         | GetMlxSensitivity         | blocking  | get_mlx_sensitivity_handler   |
         | SetMlxSensitivity         | async     | set_mlx_sensitivity_handler   |
+        | GetMlxBoardConfig        | async     | get_mlx_board_config_handler  |
+        | GetFirmwareVersion       | blocking  | get_firmware_version_handler  |
         | GetMlxTiming              | async     | get_mlx_timing_handler        |
         | GetBoardPresence          | async     | get_board_presence_handler     |
     };
