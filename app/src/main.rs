@@ -559,8 +559,9 @@ impl MlxHardware {
         let mut uniform = None;
         for board in &self.boards {
             if board.busy { return None; }
-            for sensor in &board.sensors {
-                if board.present_mask & (1 << sensor.index) == 0 { continue; }
+            for (index, sensor) in board.sensors.iter().enumerate() {
+                if board.present_mask & (1 << index) == 0 { continue; }
+                if usize::from(sensor.index) != index { return None; }
                 let [x, y, z] = sensor.resolution()?;
                 if sensor.status != MlxRegisterStatus::Verified || x != y || y != z {
                     return None;
@@ -4187,8 +4188,8 @@ fn view(context: &Context) -> Element<'_, Message> {
                     let mut lines = vec![format!("Firmware {}", hardware.firmware)];
                     for board in &hardware.boards {
                         lines.push(format!("Board {} · mask 0x{:04X}", board.board_id, board.present_mask));
-                        for sensor in &board.sensors {
-                            if board.present_mask & (1 << sensor.index) != 0 {
+                        for (index, sensor) in board.sensors.iter().enumerate() {
+                            if board.present_mask & (1 << index) != 0 {
                                 lines.push(format!("  #{} 0x{:02X} · {:?} · gain {:?} · RES {:?} · HALLCONF {:?} · TC {:?} · registers {:04X?}",
                                     sensor.index, sensor.address, sensor.status, sensor.gain(), sensor.resolution(),
                                     sensor.hall_conf(), sensor.temperature_compensation(), sensor.registers));
@@ -5076,6 +5077,32 @@ mod tracking_mode_ui_tests {
     }
 }
 
+fn run_mlx_readback(port: &str) -> Result<(), String> {
+    let port = serialport::available_ports().map_err(|e| e.to_string())?.into_iter()
+        .find(|info| info.port_name.eq_ignore_ascii_case(port))
+        .ok_or_else(|| format!("Serial port {port} is unavailable"))?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let controller = SensorWatcher::new(&SerialPortInfo(port));
+        let hardware = read_mlx_hardware(controller.get_client()).await?;
+        let mut context = Context::default();
+        let _ = update(&mut context, Message::ReceivedMlxHardware(0, false, Ok((hardware.clone(), true))));
+        let range = live_hall_range_model(&context);
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+            "configuration": hardware.metadata(),
+            "verified_uniform": context.mlx_status.is_some(),
+            "range_provenance": range.provenance,
+            "nominal_digital_half_range_mt": context.mlx_status.as_ref()
+                .and_then(|status| nominal_symmetric_mlx_half_ranges_mt(status.gain, status.resolution, status.hall_conf)),
+            "advisory_half_range_mt": range.advisory_mt,
+        })).map_err(|e| e.to_string())?);
+        if context.mlx_status.is_none() {
+            return Err("Hardware configuration is missing, mixed or unverified".into());
+        }
+        Ok(())
+    })
+}
+
 pub fn main() -> iced::Result {
     // Explicit offline research subcommand only (`app stage-replay ...`).
     // Starting the GUI with no arguments is unchanged, and the live app never
@@ -5086,6 +5113,15 @@ pub fn main() -> iced::Result {
     }
     if std::env::args().nth(1).as_deref() == Some("log-benchmark") {
         std::process::exit(logger_benchmark::run_cli());
+    }
+    if std::env::args().nth(1).as_deref() == Some("mlx-readback") {
+        let result = std::env::args().nth(2).ok_or_else(|| "usage: app mlx-readback COM_PORT".to_owned())
+            .and_then(|port| run_mlx_readback(&port));
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     iced::application(Context::default, update, view)
         .subscription(|context: &Context| {
