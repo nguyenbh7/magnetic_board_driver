@@ -18,6 +18,7 @@ mod sensor_trace;
 mod sensor_trace_plot;
 mod offline_replay;
 mod raw_logger;
+mod sha256;
 mod logger_benchmark;
 use raw_logger::{LogIngress, RawLogger, create_new_log, reopen_log_for_append};
 use offline_replay::{OfflineRecording, OfflineReplay, ReplaySpeed};
@@ -117,6 +118,11 @@ enum Message {
     LoadCbctDetectionsJson,
     CbctImportPicked(Option<PathBuf>),
     CbctJsonPicked(Option<PathBuf>),
+    SelectCbctRegionFile,
+    CbctRegionFilePicked(Option<PathBuf>),
+    OpenCbctRegionOverlay,
+    ConfirmCbctOverlayReviewed,
+    ApproveCbctInferredChips,
     CbctImportCompleted(Result<cbct_geometry::CbctGeometry, String>),
     CbctProgressTick,
     CancelCbctImport,
@@ -441,6 +447,11 @@ struct Context {
     cbct_show_log: bool,
     cbct_show_details: bool,
     cbct_last_log: String,
+    /// Explicit region file for the spatial detector. Never defaulted.
+    cbct_region_file: Option<PathBuf>,
+    /// Review actions are bound to one detection output (its detections.json).
+    cbct_overlay_reviewed_for: Option<PathBuf>,
+    cbct_inferred_approved_for: Option<PathBuf>,
     mlx_gain: String,
     mlx_resolution: String,
     mlx_hall_conf: String,
@@ -460,6 +471,8 @@ struct Context {
     // filename is NOT a log until Start Logging atomically creates it.
     log_resume_available: bool,
     log_notice: String,
+    /// Unix start time and append flag of the open logging session.
+    log_session_started: Option<(f64, bool)>,
     stream_status: String,
     received_stream_frames: u64,
     latest_tracking_frame_us: Option<u64>,
@@ -928,8 +941,9 @@ fn log_status_text(context: &Context) -> String {
             String::new()
         };
         return format!(
-            "Log: {state} · {:.2} MB written · {} frames written this session · {:.0} frames/s · {pending} pending{eta}{}",
-            stats.bytes as f64 / 1e6, stats.written, rate, log_loss_status(stats),
+            "Log: {state} · {:.2} MB written · {} frames written this session · {:.0} frames/s · {pending} pending (peak {} of {}){eta}{}",
+            stats.bytes as f64 / 1e6, stats.written, rate, stats.queue_high_water,
+            raw_logger::QUEUE_FRAMES, log_loss_status(stats),
         );
     }
 
@@ -1124,13 +1138,93 @@ async fn load_offline_replay_file(
 async fn run_cbct_import_off_thread(
     path: PathBuf,
     variant: cbct_geometry::CbctDetectorVariant,
+    regions: Option<PathBuf>,
     progress: Arc<std::sync::Mutex<cbct_geometry::ImportProgress>>,
 ) -> Result<cbct_geometry::CbctGeometry, String> {
     // Snapshot method BEFORE launch. Hybrid algorithm is maintained Python code,
     // not an external notebook selected at run time.
     async_std::task::spawn_blocking(move || {
-        cbct_geometry::import_dicom_with_variant(&path,variant,progress)
+        if variant.requires_regions() {
+            cbct_geometry::import_dicom_with_regions(&path,variant,regions.as_deref(),progress)
+        } else {
+            cbct_geometry::import_dicom_with_variant(&path,variant,progress)
+        }
     }).await
+}
+
+fn select_cbct_region_file(
+    window: &dyn iced::Window,
+) -> impl Future<Output = Option<PathBuf>> + use<> {
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title("Select the spatial CT region file for THIS setup (gk_ct_spatial_regions_v1)")
+        .add_filter("Spatial region JSON", &["json"])
+        .set_parent(&window);
+    async move { dialog.pick_file().await.map(|handle| handle.path().to_path_buf()) }
+}
+
+/// Operator review state for the geometry currently loaded, if spatial.
+fn spatial_review(context: &Context) -> cbct_geometry::SpatialReview {
+    let key = context.cbct_geometry.as_ref().map(|g| g.review_key());
+    cbct_geometry::SpatialReview {
+        overlay_reviewed: key.is_some() && context.cbct_overlay_reviewed_for == key,
+        inferred_chips_approved: key.is_some() && context.cbct_inferred_approved_for == key,
+    }
+}
+
+fn open_with_system_viewer(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    let mut command = if cfg!(windows) {
+        std::process::Command::new("explorer.exe")
+    } else if cfg!(target_os="macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command.arg(path).spawn()
+}
+
+/// One JSON line per logging session event, linked to the recording file.
+fn record_log_session(context: &Context, path: &std::path::Path, event: &str,
+                      writer: Option<&RawLogger>, outcome: Option<&Result<(), String>>) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64()).unwrap_or(f64::NAN);
+    let (exe_sha256, exe_path) = match sha256::running_executable() {
+        Ok((digest, path)) => (Some(digest.clone()), Some(path.display().to_string())),
+        Err(error) => (None, Some(format!("UNAVAILABLE: {error}"))),
+    };
+    let stats = writer.map(RawLogger::snapshot);
+    let drain = writer.and_then(RawLogger::drain_report);
+    let record = serde_json::json!({
+        "format": "MLXBF002 logger session diagnostics v1",
+        "event": event,
+        "unix_time_s": now,
+        "session_started_unix_s": context.log_session_started.map(|s| s.0),
+        "appended_to_existing_log": context.log_session_started.map(|s| s.1),
+        "recording": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "desktop_build": option_env!("HE_BUILD_REVISION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        "executable_sha256": exe_sha256,
+        "executable_path": exe_path,
+        "queue_capacity_frames": raw_logger::QUEUE_FRAMES,
+        "queue_high_water_frames": stats.map(|s| s.queue_high_water),
+        "frames_accepted": stats.map(|s| s.accepted),
+        "frames_written": stats.map(|s| s.written),
+        "bytes_total": stats.map(|s| s.bytes),
+        "dropped_queue_full": stats.map(|s| s.queue_drops),
+        "dropped_writer_unavailable": stats.map(|s| s.writer_unavailable),
+        "upstream_missing_frames": stats.map(|s| s.upstream_missing),
+        "pending_at_stop_frames": drain.map(|d| d.pending_at_stop),
+        "drain_writes_s": drain.map(|d| d.write_drain.as_secs_f64()),
+        "drain_including_final_sync_s": drain.map(|d| d.total_drain.as_secs_f64()),
+        "result": outcome.map(|r| match r { Ok(()) => "synced_and_closed".to_string(), Err(e) => format!("error: {e}") }),
+    });
+    raw_logger::append_diagnostics(path, &record)
+        .map_err(|error| format!("Logger diagnostics not saved ({error})"))
+}
+
+fn short_sha() -> String {
+    match sha256::running_executable() {
+        Ok((digest, _)) => digest[..16].to_string(),
+        Err(_) => "unavailable".into(),
+    }
 }
 
 async fn find_hdmm_ct_candidates_off_thread(
@@ -1615,8 +1709,12 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
         Message::CbctImportPicked(path) => {
             if let Some(path) = path {
                 if context.cbct_importing { return Task::none(); }
-                context.cbct_importing = true;
                 let variant=context.cbct_detector_variant;
+                if variant.requires_regions() && context.cbct_region_file.is_none() {
+                    context.cbct_status = "Spatially constrained detector: select the region file for this setup first. No default exists and no other detector is used instead.".into();
+                    return Task::none();
+                }
+                context.cbct_importing = true;
                 context.cbct_status = format!(
                     "{}: detecting magnets, 48 chips, and glass BB from {} (background task)...",
                     variant,path.display()
@@ -1637,7 +1735,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 context.cbct_progress = Some(Arc::clone(&progress));
                 context.cbct_started = Some(std::time::Instant::now());
                 Task::perform(
-                    run_cbct_import_off_thread(path,variant,progress),
+                    run_cbct_import_off_thread(path,variant,context.cbct_region_file.clone(),progress),
                     Message::CbctImportCompleted,
                 )
             } else {
@@ -1682,6 +1780,73 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                         context.cbct_status = format!("CBCT import failed: {error}");
                     }
                 }
+            }
+            Task::none()
+        }
+        Message::SelectCbctRegionFile => {
+            if context.cbct_importing { return Task::none(); }
+            iced::window::oldest()
+                .and_then(|id| iced::window::run(id, select_cbct_region_file))
+                .then(Task::future)
+                .map(Message::CbctRegionFilePicked)
+        }
+        Message::CbctRegionFilePicked(path) => {
+            if context.cbct_importing { return Task::none(); }
+            if let Some(path) = path {
+                if context.cbct_region_file.as_ref() != Some(&path) {
+                    // Different regions are a different unreviewed geometry source.
+                    if context.cbct_geometry.as_ref().is_some_and(|g| g.spatial_provenance().is_some()) {
+                        context.cbct_geometry = None;
+                        context.gk_calibration.calibrated_candidate = None;
+                        context.gk_calibration.cad_review_preview = None;
+                        context.gk_calibration.cad_review_summary = None;
+                        context.gk_calibration.cad_review_details_expanded = false;
+                        context.gk_calibration.cad_mapping_approved = false;
+                        context.rigid_fit.invalidate_for_gk_calibration();
+                    }
+                    context.cbct_status = format!("Region file selected: {}. Import the CT with the spatially constrained detector.", path.display());
+                    context.cbct_region_file = Some(path);
+                }
+            }
+            Task::none()
+        }
+        Message::OpenCbctRegionOverlay => {
+            let Some(overlay) = context.cbct_geometry.as_ref()
+                .and_then(|g| g.spatial_provenance()).map(|p| p.overlay_png.clone()) else {
+                context.cbct_status = "No spatial region overlay for the current geometry.".into();
+                return Task::none();
+            };
+            context.cbct_status = if !overlay.is_file() {
+                format!("Region overlay missing: {}. The geometry cannot be accepted without it.", overlay.display())
+            } else {
+                match open_with_system_viewer(&overlay) {
+                    Ok(_) => format!("Opened region overlay {}. Check every board and magnet lies well inside its region, chips are green (direct) and no stage part is selected.", overlay.display()),
+                    Err(e) => format!("Cannot open the overlay automatically ({e}). Open it manually: {}", overlay.display()),
+                }
+            };
+            Task::none()
+        }
+        Message::ConfirmCbctOverlayReviewed => {
+            match context.cbct_geometry.as_ref().and_then(|g| g.spatial_provenance().map(|p| (g.review_key(), p.overlay_png.clone()))) {
+                Some((key, overlay)) if overlay.is_file() => {
+                    context.cbct_overlay_reviewed_for = Some(key);
+                    context.gk_calibration.cad_mapping_approved = false;
+                    context.cbct_status = format!("Region overlay review recorded for this detection ({}). Mapping approval is still required.", overlay.display());
+                }
+                Some((_, overlay)) => context.cbct_status = format!("Region overlay missing: {}", overlay.display()),
+                None => context.cbct_status = "No spatial geometry to review.".into(),
+            }
+            Task::none()
+        }
+        Message::ApproveCbctInferredChips => {
+            match context.cbct_geometry.as_ref() {
+                Some(g) if g.inferred_chip_count() > 0 && spatial_review(context).overlay_reviewed => {
+                    context.cbct_inferred_approved_for = Some(g.review_key());
+                    context.gk_calibration.cad_mapping_approved = false;
+                    context.cbct_status = format!("Operator approved {} inferred chip site(s) as lattice predictions for this detection only.", g.inferred_chip_count());
+                }
+                Some(g) if g.inferred_chip_count() > 0 => context.cbct_status = "Review the region overlay before approving inferred chips.".into(),
+                _ => context.cbct_status = "No inferred chips need approval.".into(),
             }
             Task::none()
         }
@@ -1925,8 +2090,10 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
         }
         Message::ApproveCadGkRegistration => {
             // Preview AND the current candidate must independently validate.
+            let review=spatial_review(context);
             let validated=context.cbct_geometry.as_ref()
                 .ok_or_else(|| "CT geometry missing".to_string())
+                .and_then(|g|g.check_spatial_acceptance(review).map(|()|g))
                 .and_then(|g|g.registration_review_cad_preview());
             match validated {
                 Ok(current) if context.gk_calibration.cad_review_preview.as_ref()==Some(&current) => {
@@ -2020,8 +2187,9 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 if context.magnet_setup.requested()? != context.magnet_setup.applied {
                     return Err("Apply the edited magnet dimensions before calibrating".into());
                 }
-                let mut profile = geometry.experimental_profile_with_dimensions(
-                    context.gk_calibration.cad_mapping_approved, context.magnet_setup.applied)?;
+                let mut profile = geometry.experimental_profile_reviewed(
+                    context.gk_calibration.cad_mapping_approved, context.magnet_setup.applied,
+                    spatial_review(context))?;
                 if context.marker_free_stage {
                     profile.name = "GK marker-free rotational stage".into();
                 }
@@ -2095,7 +2263,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
         }
         Message::GkCalibrationExportPicked(path) => {
             if let Some(path) = path {
-                let data = context.cbct_geometry.as_ref()
+                let mut data = context.cbct_geometry.as_ref()
                     .zip(context.gk_calibration.reference.as_ref())
                     .map(|(geometry, reference)| {
                         serde_json::json!({
@@ -2203,6 +2371,19 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                             "calibration_model_activated": context.rigid_fit.enabled()
                         })
                     });
+                if let (Some(value),Some(geometry))=(data.as_mut(),context.cbct_geometry.as_ref()) {
+                    // Spatial provenance, firmware site order and chip provenance
+                    // must survive export so a reload passes the same checks.
+                    geometry.augment_detector_replay(&mut value["detector_replay"]);
+                    if geometry.spatial_provenance().is_some() {
+                        value["geometry_sensor_order"]=serde_json::json!("firmware_index_from_spatial_detector_verified");
+                        value["spatial_review"]=serde_json::json!({
+                            "overlay_reviewed": spatial_review(context).overlay_reviewed,
+                            "inferred_chips_approved": spatial_review(context).inferred_chips_approved,
+                            "inferred_chip_count": geometry.inferred_chip_count(),
+                        });
+                    }
+                }
                 let data = data.or_else(|| context.gk_calibration.reference.as_ref().map(|reference| {
                     // A complete raw-field record survives even if today's
                     // DICOM is missing or the detector finds too few objects.
@@ -2796,8 +2977,13 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                     context.logged_bytes=8;
                     context.log_stop_requested=false;
                     context.log_write_failed=false;
+                    context.log_session_started=Some((std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(f64::NAN), false));
+                    let provenance=record_log_session(context,&path,"start",None,None)
+                        .err().map(|e|format!(" WARNING: {e}")).unwrap_or_default();
                     context.log_notice=format!(
-                        "LOGGING STARTED: {}. Saving incoming board frames; start the field stream if needed.",path.display());
+                        "LOGGING STARTED: {}. Saving incoming board frames; start the field stream if needed. App SHA-256 {}…{provenance}",
+                        path.display(),short_sha());
                 }
                 Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists => {
                     context.log_notice=format!(
@@ -2846,8 +3032,12 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                         context.log_resume_available=false;
                         context.logged_bytes=bytes;
                         context.log_stop_requested=false;
+                        context.log_session_started=Some((std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(f64::NAN), true));
+                        let provenance=record_log_session(context,&path,"start",None,None)
+                            .err().map(|e|format!(" WARNING: {e}")).unwrap_or_default();
                         context.log_notice=format!(
-                            "APPENDING to existing log: {}. Previous bytes preserved; Start Field Stream if stopped.",path.display());
+                            "APPENDING to existing log: {}. Previous bytes preserved; Start Field Stream if stopped.{provenance}",path.display());
                     }
                     Err(error) => {
                         context.log_notice=format!(
@@ -2868,22 +3058,38 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             Task::none()
         },
         Message::RawLogPoll => {
-            if let Some(writer) = &mut context.file_writer {
-                if let Some(result) = writer.poll() {
+            let finished = context.file_writer.as_mut().and_then(RawLogger::poll);
+            if let Some(result) = finished {
+                {
+                    let writer = context.file_writer.as_ref().expect("polled writer");
                     let stats = writer.snapshot();
+                    let drain = writer.drain_report();
+                    let saved = context.log_file_path.as_deref()
+                        .map(|path| record_log_session(context, path, "close", Some(writer), Some(&result)))
+                        .unwrap_or_else(|| Err("Logger diagnostics not saved (no log path)".into()));
                     context.logged_bytes = stats.bytes;
                     context.file_writer = None;
                     context.log_stop_requested = false;
+                    context.log_session_started = None;
                     context.log_resume_available = result.is_ok();
                     context.log_write_failed = result.is_err();
                     let losses = log_loss_status(stats);
+                    let diagnostics = format!(
+                        " Queue peak {} of {} frames; drain {}; app SHA-256 {}…{}",
+                        stats.queue_high_water, raw_logger::QUEUE_FRAMES,
+                        drain.map(|d| format!("{:.3} s writes, {:.3} s with final sync ({} frames pending at stop)",
+                            d.write_drain.as_secs_f64(), d.total_drain.as_secs_f64(), d.pending_at_stop))
+                            .unwrap_or_else(|| "not measured (writer ended before Stop Logging)".into()),
+                        short_sha(),
+                        match saved { Ok(()) => " (saved to .logger.jsonl)".to_string(), Err(e) => format!(" WARNING: {e}") },
+                    );
                     context.log_notice = match result {
                         Ok(()) => format!(
-                            "Log synced and closed. {} frames written this session{losses}. Resume previous log to append.",
+                            "Log synced and closed. {} frames written this session{losses}. Resume previous log to append.{diagnostics}",
                             stats.written,
                         ),
                         Err(error) => format!(
-                            "RAW LOG ERROR: {error}. {} frames written before error, {} accepted frames unconfirmed{losses}. Append disabled; verify the file.",
+                            "RAW LOG ERROR: {error}. {} frames written before error, {} accepted frames unconfirmed{losses}. Append disabled; verify the file.{diagnostics}",
                             stats.written, stats.pending(),
                         ),
                     };
@@ -3292,12 +3498,43 @@ fn view(context: &Context) -> Element<'_, Message> {
             row![
                 text("Detector:"),
                 pick_list(
-                    cbct_geometry::CbctDetectorVariant::ALL.to_vec(),
+                    cbct_geometry::CbctDetectorVariant::SELECTABLE.to_vec(),
                     Some(context.cbct_detector_variant),
                     Message::SelectCbctDetectorVariant,
                 ),
             ].spacing(8),
             text("Original: baseline detector, speedups off. Hybrid: alternate board detector. Optimized: accelerated maintained detector."),
+            text("Spatially constrained: searches only inside the boxes of a region file you select for this setup. No default file, no automatic fallback. Sites arrive in firmware order with direct/inferred labels; review the region overlay before approval."),
+            if context.cbct_detector_variant.requires_regions() {
+                row![
+                    if context.cbct_importing { button("Select region file") }
+                    else { button("Select region file").on_press(Message::SelectCbctRegionFile) },
+                    text(context.cbct_region_file.as_ref()
+                        .map(|p| format!("Regions: {}", p.display()))
+                        .unwrap_or_else(|| "No region file selected. Import is blocked.".into())),
+                ].spacing(8)
+            } else { row![] },
+            if let Some(geometry) = context.cbct_geometry.as_ref().filter(|g| g.spatial_provenance().is_some()) {
+                let review = spatial_review(context);
+                let inferred = geometry.inferred_chip_count();
+                column![
+                    row![
+                        button("Open region overlay").on_press(Message::OpenCbctRegionOverlay),
+                        if review.overlay_reviewed { button("Overlay reviewed") }
+                        else { button("I reviewed the overlay").on_press(Message::ConfirmCbctOverlayReviewed) },
+                        if inferred > 0 && !review.inferred_chips_approved && review.overlay_reviewed {
+                            button("Approve inferred chips").on_press(Message::ApproveCbctInferredChips)
+                        } else { button("Approve inferred chips") },
+                    ].spacing(8),
+                    text(format!("Overlay review: {} · inferred chips: {}{}",
+                        if review.overlay_reviewed { "DONE" } else { "REQUIRED before approval" },
+                        inferred,
+                        if inferred == 0 { String::new() }
+                        else if review.inferred_chips_approved { " (operator approved)".into() }
+                        else { " (APPROVAL REQUIRED)".into() })),
+                    text(geometry.chip_provenance_lines().join("\n")),
+                ].spacing(4)
+            } else { column![] },
             text("Original, Hybrid and Optimized are bundled with the app. Hybrid uses separately reviewed PCB geometry; the DICOM Python environment is still required."),
             text("Changing detector revokes mapping approval. CT import detects magnets, chips and optional glass BB ONLY. The optical HDMM sticker is a separate, operator-reviewed search; importing CT never identifies it or enables tracking."),
             row![
@@ -5123,6 +5360,8 @@ pub fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // Hash the running executable once, off the UI thread, for log provenance.
+    std::thread::spawn(|| { let _ = sha256::running_executable(); });
     iced::application(Context::default, update, view)
         .subscription(|context: &Context| {
             let mut subscriptions = Vec::new();

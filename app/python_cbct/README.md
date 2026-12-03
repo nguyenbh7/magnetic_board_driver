@@ -1,3 +1,50 @@
+## Spatially constrained detector (fourth option, 2026-12-03)
+
+**Spatially constrained** is a fourth, explicitly selected detector. It
+searches only inside the LPS regions of a region file that the operator
+selects for the physical setup. It never runs by default, has no default
+region file and never falls back to Original, Optimized or Hybrid, which are
+unchanged.
+
+The research modules `spatial_regions.py`, `grid_pose.py` and
+`cbct_detect_spatial.py` are byte-identical copies from HE commit
+`6c8aca9076fb0304293a63dd2d2c26e243086b8d`. `spatial_app_bridge.py`
+verifies their SHA-256 values before every run (`.gitattributes` keeps their
+bytes intact on Windows), and it adds the DICOM frame UID and provenance. The
+example region file `region_configs/rotation_stage_20261201.json` describes
+only the December 1 rotation-stage setup. Other setups need their own file.
+
+```powershell
+python .\app\python_cbct\cbct_detect.py SCAN.zip --output OUT `
+  --detector-variant spatial --regions REGIONS.json
+```
+
+The output differs from the legacy detectors as follows.
+
+| Item | Legacy detectors | Spatially constrained |
+|---|---|---|
+| Chip order | Detector order, mapped in Rust | Firmware order (`site_order`). Rust checks it and does not remap |
+| Connector side | Measured or CAD PCB centre | CT connector evidence. Ambiguous evidence is rejected |
+| Chip provenance | None | `direct` or `inferred` for each chip. Inferred chips need separate operator approval |
+| Glass BB | Usually expected | Not searched. Zero BBs is expected |
+| Magnet axis | Unsigned | Unsigned outline axis, marked unreliable near metal |
+
+The import fails closed when the region file is invalid or lies outside the
+scan, when a board or magnet is missing, when a magnet lies within 6 mm of its
+region edge (a moved magnet or a stage part in the region), when connector
+evidence is ambiguous and when the firmware order fails its independent check.
+The application refuses the half-maximum depth option. After import, select
+**Open region overlay**, inspect `regions.png` and then select
+**I reviewed the overlay**. Mapping approval and the calibration profile are
+refused until this is done. Inferred chips must also be approved.
+
+`compare_spatial_detections.py` compares two outputs index by index for archive
+acceptance. Synthetic tests: `test_spatial_regions.py` (ported from HE) and
+`test_spatial_app_bridge.py`. Run time on the lab laptop and review of the
+overlay on a new acquisition are still required before any measurement use.
+
+---
+
 ## Anatomy-first HDMM sticker proposals (2026-11-12)
 
 The experimental `hdmm_anatomy_first.py`, `hdmm_nose_slice_profile.py`,

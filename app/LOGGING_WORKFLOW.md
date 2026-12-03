@@ -41,6 +41,27 @@ leaves streaming active. Use **Stop Field Stream** to stop streaming.
   accepted frames whose writes could not be confirmed, and disable append. Keep
   the affected file for integrity inspection before scientific use.
 
+## Acquisition diagnostics
+
+Each logging session appends JSON lines to `<recording>.logger.jsonl` next to
+the recording. A `start` line is written when logging starts or resumes, so it
+survives a later crash. A `close` line is written when the writer finishes.
+Each line records the following values:
+
+- the SHA-256 and path of the running executable, hashed once at startup
+  from the file that is actually running, with the build revision
+- the queue capacity and the **queue high-water mark**, which is the largest
+  number of accepted but unwritten frames in the session
+- frames accepted and written, bytes and each loss counter
+- the **measured drain duration**, timed by the writer thread from **Stop
+  Logging** to the last write and to the end of the final sync, with the
+  frames pending at stop
+
+The panel shows the current pending count and its peak. The closing notice
+repeats the peak, the measured drain and the leading part of the executable
+hash. A drain is reported as not measured when the writer ended before
+**Stop Logging**. The `.mlx.json` settings sidecar is unchanged.
+
 The native save dialog may also ask for overwrite confirmation. That
 confirmation is *not* the app's security boundary; the atomic exclusive
 open refuses existing files regardless of the dialog result.

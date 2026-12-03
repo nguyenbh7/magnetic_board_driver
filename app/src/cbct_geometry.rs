@@ -17,11 +17,20 @@ pub enum CbctDetectorVariant {
     Hybrid,
     #[default]
     Optimized,
+    /// Fourth, explicitly selected detector. Requires an operator-chosen
+    /// region file; never a default and never a fallback for another method.
+    Spatial,
 }
 impl CbctDetectorVariant {
+    /// The three legacy whole-scan detectors, unchanged.
     pub const ALL: [Self; 3] = [Self::Original, Self::Hybrid, Self::Optimized];
+    /// Every detector the operator may pick, including the spatial one.
+    pub const SELECTABLE: [Self; 4] = [Self::Original, Self::Hybrid, Self::Optimized, Self::Spatial];
     fn cli_value(self) -> &'static str {
-        match self { Self::Original => "original", Self::Hybrid => "hybrid", Self::Optimized => "optimized" }
+        match self {
+            Self::Original => "original", Self::Hybrid => "hybrid",
+            Self::Optimized => "optimized", Self::Spatial => "spatial",
+        }
     }
     fn python_args(self) -> Vec<std::ffi::OsString> {
         use std::ffi::OsString;
@@ -29,8 +38,10 @@ impl CbctDetectorVariant {
             Self::Optimized => vec![],
             Self::Original => vec![OsString::from("--detector-variant"),OsString::from("original")],
             Self::Hybrid => vec![OsString::from("--detector-variant"),OsString::from("hybrid")],
+            Self::Spatial => vec![OsString::from("--detector-variant"),OsString::from("spatial")],
         }
     }
+    pub fn requires_regions(self) -> bool { self == Self::Spatial }
 }
 impl std::fmt::Display for CbctDetectorVariant {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,8 +49,60 @@ impl std::fmt::Display for CbctDetectorVariant {
             Self::Original => "Original",
             Self::Hybrid => "Hybrid",
             Self::Optimized => "Optimized",
+            Self::Spatial => "Spatially constrained",
         })
     }
+}
+
+/// Operator actions required before spatial geometry is accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpatialReview {
+    pub overlay_reviewed: bool,
+    pub inferred_chips_approved: bool,
+}
+
+/// Identity of a spatially constrained detection, shared by its boards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialProvenance {
+    pub detector: String,
+    pub region_config_name: String,
+    pub region_config_sha256: String,
+    pub region_config_path: Option<String>,
+    pub depth_method: String,
+    pub source_commit: Option<String>,
+    pub source_sha256: std::collections::BTreeMap<String, String>,
+    /// Region and detection overlay written beside detections.json.
+    pub overlay_png: PathBuf,
+}
+
+/// Per-board evidence from the spatial detector. Sites are in FIRMWARE order.
+#[derive(Debug, Clone)]
+pub struct SpatialBoardEvidence {
+    pub provenance: Arc<SpatialProvenance>,
+    /// true = chip centroid measured directly; false = lattice prediction.
+    pub chip_direct: [bool; 16],
+    /// Dense-material fraction at the expected JST row and on the opposite side.
+    pub jst_toward_prior: f64,
+    pub jst_opposite: f64,
+    pub detector_raw_to_lps: Option<[[f64; 3]; 3]>,
+    pub seed_method: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpatialMagnetEvidence {
+    pub other_candidates_in_region: u32,
+    pub center_spread_over_thresholds_mm: f64,
+}
+
+pub const SPATIAL_DETECTOR: &str = "spatially_constrained_v1";
+const SPATIAL_SOURCES: [&str; 3] = ["spatial_regions.py", "grid_pose.py", "cbct_detect_spatial.py"];
+/// Dense-material fraction needed at the JST row, and the minimum ratio to
+/// the opposite side. Archived scans: 0.13-0.18 toward, 0.000 opposite.
+const SPATIAL_JST_MIN_FRACTION: f64 = 0.05;
+const SPATIAL_JST_MIN_RATIO: f64 = 10.0;
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Default, Debug)]
@@ -84,6 +147,9 @@ pub struct CbctMagnet {
     pub offset_from_origin_mm: [f64; 3],
     pub offset_in_rigid_frame_mm: [f64; 3],
     pub unsigned_axis_lps: [f64; 3],
+    /// Spatial detector only. Its axis is the bloomed outline's long axis
+    /// and is unreliable near metal.
+    pub spatial: Option<SpatialMagnetEvidence>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +169,9 @@ pub struct CbctArray {
     /// CAD reconstruction's confidence, not independent CT connector visibility.
     pub cad_nominal_prior_valid: bool,
     pub detection_method: Option<String>,
+    /// Spatial detector only: chip positions are then in firmware order,
+    /// which registration verifies rather than remaps.
+    pub spatial: Option<SpatialBoardEvidence>,
 }
 /// Provisional v2 CT/JST chip correspondence, in firmware sensor order.
 /// The coordinate transformation uses the KiCad/A1 chip-axis hypothesis.
@@ -141,6 +210,28 @@ struct DetectorReport {
     #[serde(default)]
     requires_review: bool,
     objects: Vec<DetectedObject>,
+    #[serde(default)]
+    detector: Option<String>,
+    #[serde(default)]
+    region_config_name: Option<String>,
+    #[serde(default)]
+    region_config_sha256: Option<String>,
+    #[serde(default)]
+    region_config_path: Option<String>,
+    #[serde(default)]
+    depth_method: Option<String>,
+    #[serde(default)]
+    spatial_source_commit: Option<String>,
+    #[serde(default)]
+    spatial_source_sha256: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    spatial_blockers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JstEvidence {
+    toward_prior_jst: f64,
+    opposite: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +248,15 @@ struct DetectedObject {
     pcb_center_cad_estimate_lps_mm: Option<[f64; 3]>,
     pcb_cad_geometry: Option<PcbCadGeometry>,
     detection_method: Option<String>,
+    // Spatial detector fields.
+    site_order: Option<String>,
+    chip_provenance: Option<Vec<String>>,
+    jst_dense_fraction: Option<JstEvidence>,
+    raw_to_lps: Option<[[f64; 3]; 3]>,
+    seed_method: Option<String>,
+    clear_of_region_boundary_6mm: Option<bool>,
+    other_candidates_in_region: Option<u32>,
+    center_spread_over_thresholds_mm: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +377,210 @@ fn ct_board_failure_diagnostics(raw: &str) -> String {
 fn valid_point(point: &[f64; 3]) -> bool {
     point.iter().all(|value| value.is_finite())
 }
+
+/// Report-level checks for the spatial detector. Any missing provenance or
+/// a detector-reported blocker rejects the whole report.
+fn spatial_provenance(report: &DetectorReport, qc_directory: &Path) -> Result<SpatialProvenance, String> {
+    if report.detector.as_deref()!=Some(SPATIAL_DETECTOR) {
+        return Err(format!("Spatial report must come from {SPATIAL_DETECTOR}, got {:?}",report.detector));
+    }
+    let region_sha=report.region_config_sha256.clone().filter(|h|is_sha256(h))
+        .ok_or("Spatial report lacks the SHA-256 of its explicit region file")?;
+    let region_name=report.region_config_name.clone().filter(|n|!n.trim().is_empty())
+        .ok_or("Spatial report lacks the region file name")?;
+    let depth=report.depth_method.clone().unwrap_or_else(||"weighted".into());
+    if depth!="weighted" {
+        return Err(format!("Spatial depth method {depth} is not enabled in the application; use weighted"));
+    }
+    let sources=report.spatial_source_sha256.clone().unwrap_or_default();
+    if sources.len()!=SPATIAL_SOURCES.len()
+        || !SPATIAL_SOURCES.iter().all(|name|sources.get(*name).is_some_and(|h|is_sha256(h))) {
+        return Err("Spatial report lacks the vendored detector source SHA-256 digests".into());
+    }
+    if let Some(blockers)=report.spatial_blockers.as_ref().filter(|b|!b.is_empty()) {
+        return Err(format!("Spatial detector reported blocking issues: {}",blockers.join("; ")));
+    }
+    Ok(SpatialProvenance {
+        detector:SPATIAL_DETECTOR.into(),
+        region_config_name:region_name,
+        region_config_sha256:region_sha.to_ascii_lowercase(),
+        region_config_path:report.region_config_path.clone(),
+        depth_method:depth,
+        source_commit:report.spatial_source_commit.clone(),
+        source_sha256:sources,
+        overlay_png:qc_directory.join("regions.png"),
+    })
+}
+
+/// A magnet near its region edge may be a moved magnet or a stage part
+/// that the region clipped. The integration plan makes that an error.
+fn spatial_magnet_evidence(object: &DetectedObject) -> Result<SpatialMagnetEvidence, String> {
+    if object.clear_of_region_boundary_6mm!=Some(true) {
+        return Err(format!(
+            "{} lies within 6 mm of its region edge (or the check is missing). The region may have missed a moved magnet or included a stage part. Redraw or verify the regions; no geometry imported",
+            object.name));
+    }
+    let spread=object.center_spread_over_thresholds_mm
+        .filter(|v|v.is_finite() && *v>=0.0)
+        .ok_or_else(||format!("{} lacks its threshold-spread diagnostic",object.name))?;
+    Ok(SpatialMagnetEvidence {
+        other_candidates_in_region:object.other_candidates_in_region
+            .ok_or_else(||format!("{} lacks its other-candidate count",object.name))?,
+        center_spread_over_thresholds_mm:spread,
+    })
+}
+
+fn spatial_board_evidence(object: &DetectedObject, provenance: &Arc<SpatialProvenance>)
+    -> Result<SpatialBoardEvidence, String> {
+    let name=&object.name;
+    if object.site_order.as_deref()!=Some("firmware_index") {
+        return Err(format!("{name}: spatial sites must be declared in firmware_index order"));
+    }
+    if object.board_center_source.is_some() || object.board_center_lps_mm.is_some()
+        || object.pcb_cad_geometry.is_some() {
+        return Err(format!("{name}: spatial board carries an unsupported PCB-centre annotation"));
+    }
+    let labels=object.chip_provenance.as_ref()
+        .ok_or_else(||format!("{name}: spatial board lacks per-chip provenance"))?;
+    if labels.len()!=16 {
+        return Err(format!("{name}: expected 16 chip provenance labels"));
+    }
+    let mut chip_direct=[false;16];
+    for (slot,label) in chip_direct.iter_mut().zip(labels) {
+        *slot=match label.as_str() {
+            "direct"=>true,
+            "inferred"=>false,
+            other=>return Err(format!("{name}: unknown chip provenance {other:?}")),
+        };
+    }
+    let jst=object.jst_dense_fraction.as_ref()
+        .ok_or_else(||format!("{name}: spatial board lacks connector evidence"))?;
+    if !(jst.toward_prior_jst.is_finite() && jst.opposite.is_finite()) {
+        return Err(format!("{name}: nonfinite connector evidence"));
+    }
+    if let Some(m)=object.raw_to_lps {
+        if !m.iter().all(valid_point) {
+            return Err(format!("{name}: nonfinite detector raw-to-LPS matrix"));
+        }
+    }
+    Ok(SpatialBoardEvidence {
+        provenance:Arc::clone(provenance),
+        chip_direct,
+        jst_toward_prior:jst.toward_prior_jst,
+        jst_opposite:jst.opposite,
+        detector_raw_to_lps:object.raw_to_lps,
+        seed_method:object.seed_method.clone(),
+    })
+}
+
+/// Documented GK mounting: chip-face normal axis/sign and JST direction (LPS).
+fn gk_mounting(name: &str) -> Result<(usize, f64, [f64; 3]), String> {
+    match name {
+        "array_superior"=>Ok((2,-1.0,[-1.0,0.0,0.0])),
+        "array_left"=>Ok((0,-1.0,[0.0,0.0,-1.0])),
+        "array_right"=>Ok((0,1.0,[0.0,0.0,-1.0])),
+        _=>Err(format!("{name}: unknown GK board mounting")),
+    }
+}
+
+/// Register a spatial board whose sites the detector already put in firmware
+/// order. The order is checked independently, never remapped: the JST side
+/// must be unambiguous in the CT, the site lattice must point away from it
+/// with the documented handedness, and the legacy sort must give identity.
+fn register_spatial_board(name: &str, raw_id: u16, array: &CbctArray, evidence: &SpatialBoardEvidence)
+    -> Result<CbctRegisteredBoard, String> {
+    let (axis,sign,jst_prior)=gk_mounting(name)?;
+    let normal=unit(array.chip_face_normal_lps
+        .ok_or_else(||format!("{name}: missing CT chip-face normal"))?)?;
+    if normal[axis]*sign<0.5 {
+        return Err(format!("{name}: CT normal disagrees with known chip-facing GK mounting"));
+    }
+    let (toward,opposite)=(evidence.jst_toward_prior,evidence.jst_opposite);
+    if toward<SPATIAL_JST_MIN_FRACTION || toward<SPATIAL_JST_MIN_RATIO*opposite {
+        return Err(format!(
+            "{name}: connector side is ambiguous in the CT (dense fraction {toward:.3} at the expected JST row, {opposite:.3} opposite)"));
+    }
+    let points=&array.detected_chip_positions_lps_mm;
+    if points.len()!=16 || !points.iter().all(valid_point) {
+        return Err(format!("{name}: expected 16 finite CT chip positions"));
+    }
+    let mut centroid=[0.0;3];
+    for p in points { for k in 0..3 {centroid[k]+=p[k]/16.0;} }
+    let mut along_rows=[0.0;3];
+    let mut along_columns=[0.0;3];
+    for c in 0..4 {
+        for r in 0..4 {
+            let i=4*c+r;
+            if r<3 { let d=offset(points[i+1],points[i]); for k in 0..3 {along_rows[k]+=d[k];} }
+            if c<3 { let d=offset(points[i+4],points[i]); for k in 0..3 {along_columns[k]+=d[k];} }
+        }
+    }
+    let in_plane=|v:[f64;3]| { let n=dot(v,normal); [v[0]-n*normal[0],v[1]-n*normal[1],v[2]-n*normal[2]] };
+    let up=unit(in_plane(along_rows))?;
+    let expected_up=unit(in_plane([-jst_prior[0],-jst_prior[1],-jst_prior[2]]))?;
+    if dot(up,expected_up)<0.9 {
+        return Err(format!("{name}: firmware rows do not point away from the documented JST side"));
+    }
+    let right=unit(cross(up,normal))?;
+    if dot(unit(in_plane(along_columns))?,right)<0.9 {
+        return Err(format!("{name}: firmware columns have the wrong handedness for the chip face"));
+    }
+    let (permutation,rms,maxerr)=grid_permutation(points,centroid,right,up,normal);
+    if permutation!=std::array::from_fn::<usize,16,_>(|i|i) {
+        return Err(format!("{name}: detector firmware order disagrees with an independent sort ({permutation:?})"));
+    }
+    if rms>0.70 || maxerr>1.50 {
+        return Err(format!("{name}: CT-to-v2 firmware grid is inconsistent (RMS {rms:.3} mm, max {maxerr:.3} mm)"));
+    }
+    let raw_to_lps=[
+        [-up[0],right[0],normal[0]],
+        [-up[1],right[1],normal[1]],
+        [-up[2],right[2],normal[2]],
+    ];
+    if let Some(reported)=evidence.detector_raw_to_lps {
+        let worst=reported.iter().flatten().zip(raw_to_lps.iter().flatten())
+            .map(|(a,b)|(a-b).abs()).fold(0.0,f64::max);
+        if worst>0.05 {
+            return Err(format!("{name}: detector raw-to-LPS axes disagree with the site lattice ({worst:.3})"));
+        }
+    }
+    Ok(CbctRegisteredBoard {
+        detection_name:name.into(),raw_board_id:raw_id,
+        firmware_to_detector:permutation,
+        sensors_lps_mm:points.clone(),
+        raw_to_lps, geometric_rms_mm:rms,
+        // No PCB centre exists here; the connector evidence is reported instead.
+        jst_proxy_offset_mm:0.0,
+    })
+}
+
+/// Firmware permutation from chip positions given board axes: columns along
+/// `right`, rows along `up`, index = 4*column + row, with lattice residuals.
+fn grid_permutation(points: &[[f64; 3]], centroid: [f64; 3], right: [f64; 3], up: [f64; 3], normal: [f64; 3])
+    -> ([usize; 16], f64, f64) {
+    let mut projected_pts=(0..16).map(|i|{
+        let d=offset(points[i],centroid);
+        (i,dot(d,right),dot(d,up),dot(d,normal))
+    }).collect::<Vec<_>>();
+    projected_pts.sort_by(|a,b|a.1.total_cmp(&b.1));
+    let mut permutation=[0_usize;16];
+    let mut squared=0.0;
+    let mut maxerr=0.0_f64;
+    for col in 0..4 {
+        let group=&mut projected_pts[col*4..(col+1)*4];
+        group.sort_by(|a,b|a.2.total_cmp(&b.2));
+        for row in 0..4 {
+            let (detector,x,y,z)=group[row];
+            permutation[col*4+row]=detector;
+            let expected_x=-6.75+4.5*col as f64;
+            let expected_y=-6.75+4.5*row as f64;
+            let e=((x-expected_x).powi(2)+(y-expected_y).powi(2)+z*z).sqrt();
+            squared+=e*e;
+            maxerr=maxerr.max(e);
+        }
+    }
+    (permutation,(squared/16.0).sqrt(),maxerr)
+}
 fn offset(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -310,9 +614,17 @@ impl CbctGeometry {
         }
         let detector_variant=report.selected_detector_variant.as_deref()
             .unwrap_or("original_legacy_unlabeled");
-        if !matches!(detector_variant,"original"|"hybrid"|"optimized"|"colleague"|"original_legacy_unlabeled") {
+        if !matches!(detector_variant,"original"|"hybrid"|"optimized"|"colleague"|"original_legacy_unlabeled"|"spatial") {
             return Err(format!("Unknown CBCT detector method: {detector_variant}"));
         }
+        let spatial=if detector_variant=="spatial" {
+            Some(Arc::new(spatial_provenance(&report,&qc_directory)?))
+        } else {
+            if report.detector.as_deref()==Some(SPATIAL_DETECTOR) {
+                return Err("Spatial detector output is labelled as another detector method".into());
+            }
+            None
+        };
         if matches!(detector_variant,"hybrid"|"colleague") &&
             !report.hybrid_source_sha256.as_deref()
                 .is_some_and(|h|h.len()==64 && h.bytes().all(|x|x.is_ascii_hexdigit())) {
@@ -338,6 +650,19 @@ impl CbctGeometry {
             if !valid_point(&object.center_lps_mm) {
                 return Err(format!("{} has nonfinite DICOM position", object.name));
             }
+            if spatial.is_none() && (object.site_order.is_some() || object.chip_provenance.is_some()) {
+                return Err(format!(
+                    "{} claims firmware-ordered spatial sites, but the report is not from the spatial detector",
+                    object.name));
+            }
+            let magnet_evidence=match (&spatial,object.kind.as_str()) {
+                (Some(_),"magnet")=>Some(spatial_magnet_evidence(&object)?),
+                _=>None,
+            };
+            let board_evidence=match (&spatial,object.kind.as_str()) {
+                (Some(provenance),"array")=>Some(spatial_board_evidence(&object,provenance)?),
+                _=>None,
+            };
             match object.kind.as_str() {
                 "magnet" => {
                     let axis = object.unsigned_axis_lps
@@ -352,6 +677,7 @@ impl CbctGeometry {
                         offset_from_origin_mm: [0.0; 3],
                         offset_in_rigid_frame_mm: [0.0; 3],
                         unsigned_axis_lps: [axis[0] / len, axis[1] / len, axis[2] / len],
+                        spatial: magnet_evidence,
                     });
                 }
                 "array" => {
@@ -414,6 +740,7 @@ impl CbctGeometry {
                         jst_connector_cad_estimates_lps_mm:jst,
                         cad_nominal_prior_valid,
                         detection_method:object.detection_method,
+                        spatial: board_evidence,
                     });
                 }
                 "bb" => markers.push(CbctMarker {
@@ -437,12 +764,16 @@ impl CbctGeometry {
         // if all three magnets and 48 chips were recovered and the BB alone
         // is absent. Reject inconsistent statuses rather than silently
         // treating other incomplete detections as successful imports.
-        let status_matches_bb = match report.status.as_str() {
+        // The spatial detector does not search for a glass BB: zero BBs is
+        // its only consistent state, and only a complete detection is accepted.
+        let status_matches_bb = if spatial.is_some() {
+            report.status == "unreviewed" && markers.is_empty()
+        } else { match report.status.as_str() {
             "unreviewed" => markers.len() == 1,
             "incomplete_detection" | "unreviewed_optional_bb_absent" =>
                 markers.is_empty(),
             _ => false,
-        };
+        } };
         if !status_matches_bb {
             return Err(format!(
                 "CT detector status '{}' inconsistent with {} detected BB(s); inspect detector QC",
@@ -609,6 +940,12 @@ impl CbctGeometry {
         ] {
             let array = self.arrays.iter().find(|b| b.name == name)
                 .ok_or_else(|| format!("Missing {name} for v2 registration"))?;
+            if let Some(evidence)=array.spatial.as_ref() {
+                // CT connector evidence replaces the measured PCB centre. It
+                // is used in both the strict and the reviewed-CAD paths.
+                registered.push(register_spatial_board(name,raw_id,array,evidence)?);
+                continue;
+            }
             let pcb=match array.pcb_center_lps_mm {
                 Some(measured)=>measured,
                 None if allow_reviewed_cad=>self.reviewed_cad_center(array)?,
@@ -641,28 +978,7 @@ impl CbctGeometry {
             // Local +Y is away from JST, +X is right as seen from chip face.
             let up=unit([-projected[0],-projected[1],-projected[2]])?;
             let right=unit(cross(up,normal))?;
-            let mut projected_pts=(0..16).map(|i|{
-                let d=offset(points[i],centroid);
-                (i,dot(d,right),dot(d,up),dot(d,normal))
-            }).collect::<Vec<_>>();
-            projected_pts.sort_by(|a,b|a.1.total_cmp(&b.1));
-            let mut permutation=[0_usize;16];
-            let mut squared=0.0;
-            let mut maxerr=0.0_f64;
-            for col in 0..4 {
-                let group=&mut projected_pts[col*4..(col+1)*4];
-                group.sort_by(|a,b|a.2.total_cmp(&b.2));
-                for row in 0..4 {
-                    let (detector,x,y,z)=group[row];
-                    permutation[col*4+row]=detector;
-                    let expected_x=-6.75+4.5*col as f64;
-                    let expected_y=-6.75+4.5*row as f64;
-                    let e=((x-expected_x).powi(2)+(y-expected_y).powi(2)+z*z).sqrt();
-                    squared+=e*e;
-                    maxerr=maxerr.max(e);
-                }
-            }
-            let rms=(squared/16.0).sqrt();
+            let (permutation,rms,maxerr)=grid_permutation(points,centroid,right,up,normal);
             if rms>0.70 || maxerr>1.50 {
                 return Err(format!("{name}: CT-to-v2 firmware grid is inconsistent (RMS {rms:.3} mm, max {maxerr:.3} mm)"));
             }
@@ -702,16 +1018,24 @@ impl CbctGeometry {
                 2=>"Right (board 2)",
                 _=>return Err("Unexpected GK raw board ID".into()),
             };
-            let source=self.arrays.iter().find(|a|a.name==board.detection_name)
-                .map(|a| match (a.pcb_center_lps_mm,a.board_center_source.as_deref()) {
-                    (Some(_),Some("HYBRID_FULL_OUTLINE_CT_REVIEW_ONLY"))=>
-                        "Hybrid CT PCB outline (UNVERIFIED)",
-                    (Some(_),_)=>"CT board geometry",
-                    (None,_)=>"KiCad board estimate",
-                }).ok_or("Registration returned unknown board")?;
+            let array=self.arrays.iter().find(|a|a.name==board.detection_name)
+                .ok_or("Registration returned unknown board")?;
+            let source=match (array.spatial.as_ref(),array.pcb_center_lps_mm,array.board_center_source.as_deref()) {
+                    (Some(_),_,_)=>"Spatial CT lattice + connector evidence".to_string(),
+                    (None,Some(_),Some("HYBRID_FULL_OUTLINE_CT_REVIEW_ONLY"))=>
+                        "Hybrid CT PCB outline (UNVERIFIED)".into(),
+                    (None,Some(_),_)=>"CT board geometry".into(),
+                    (None,None,_)=>"KiCad board estimate".into(),
+                };
+            let inferred=array.spatial.as_ref()
+                .map(|s|format!("  •  {} inferred chips",s.chip_direct.iter().filter(|d|!**d).count()))
+                .unwrap_or_default();
             lines.push(format!(
-                "{position}  •  {source}  •  {:.3} mm RMS",
+                "{position}  •  {source}  •  {:.3} mm RMS{inferred}",
                 board.geometric_rms_mm));
+        }
+        if let Some(p)=self.spatial_provenance() {
+            lines.push(format!("Review the region overlay first: {}",p.overlay_png.display()));
         }
         lines.push("Mapping is provisional. Confirm the physical board IDs, chip faces and connector directions before approval.".into());
         Ok(lines.join("\n"))
@@ -732,6 +1056,24 @@ impl CbctGeometry {
                 "CT measures sensor chips; superior PCB/JST may instead use a KiCad mounting prior.".into()
             },
             "CT-only PCB/JST positions and candidate Hall axis transforms are NOT independently validated.".into(),
+        ];
+        if let Some(p)=self.spatial_provenance() {
+            lines.extend([
+                String::new(),
+                "SPATIALLY CONSTRAINED DETECTOR: sites arrive in firmware order and were checked, not remapped.".into(),
+                format!("  Region file: {} (SHA-256 {})",p.region_config_name,p.region_config_sha256),
+                format!("  Region and detection overlay (review before approval): {}",p.overlay_png.display()),
+                "  D = chip measured directly, I = lattice prediction (inferred; requires separate approval).".into(),
+            ]);
+            lines.extend(self.chip_provenance_lines().into_iter().map(|l|format!("  {l}")));
+            for m in &self.magnets {
+                if let Some(s)=&m.spatial {
+                    lines.push(format!("  {}: axis UNRELIABLE near metal (unsigned outline axis); centre spread over thresholds {:.2} mm; {} other candidate(s) in region",
+                        m.name,s.center_spread_over_thresholds_mm,s.other_candidates_in_region));
+                }
+            }
+        }
+        lines.extend([
             String::new(),
             "Confirm before approval:".into(),
             "  Board cables: 0 = superior, 1 = patient left, 2 = patient right.".into(),
@@ -739,7 +1081,7 @@ impl CbctGeometry {
             "  Superior JST points toward patient right; both side JSTs point inferior.".into(),
             String::new(),
             "Board mapping results".into(),
-        ];
+        ]);
         for b in boards {
             let array=self.arrays.iter().find(|a|a.name==b.detection_name)
                 .ok_or("Registration returned unknown array")?;
@@ -749,17 +1091,23 @@ impl CbctGeometry {
                 2=>("Right","Patient right"),
                 _=>return Err("Unexpected GK raw board ID".into()),
             };
-            let source=match (array.pcb_center_lps_mm,array.board_center_source.as_deref()) {
-                (Some(_),Some("HYBRID_FULL_OUTLINE_CT_REVIEW_ONLY"))=>
+            let source=match (array.spatial.is_some(),array.pcb_center_lps_mm,array.board_center_source.as_deref()) {
+                (true,_,_)=>"Spatial CT chip lattice and CT connector evidence (firmware order verified, not remapped)",
+                (false,Some(_),Some("HYBRID_FULL_OUTLINE_CT_REVIEW_ONLY"))=>
                     "Hybrid full-outline CT PCB estimate (REVIEW ONLY; not validated)",
-                (Some(_),_)=>"CT-detected PCB/JST proxy (not independently validated)",
-                (None,_)=>"KiCad projected PCB/JST MOUNTING PRIOR (not CT observed)",
+                (false,Some(_),_)=>"CT-detected PCB/JST proxy (not independently validated)",
+                (false,None,_)=>"KiCad projected PCB/JST MOUNTING PRIOR (not CT observed)",
             };
             lines.push(String::new());
             lines.push(format!("{name} ({location}) — {} raw{}",b.detection_name,b.raw_board_id));
             lines.push(format!("  Orientation source: {source}"));
+            if let Some(s)=&array.spatial {
+                lines.push(format!("  CT grid RMS: {:.3} mm; JST dense fraction {:.3} expected side / {:.3} opposite",
+                    b.geometric_rms_mm,s.jst_toward_prior,s.jst_opposite));
+            } else {
             lines.push(format!("  CT grid RMS: {:.3} mm; JST offset: {:.2} mm",
                 b.geometric_rms_mm,b.jst_proxy_offset_mm));
+            }
             lines.push(format!("  Firmware sensor 0 -> CT chip {}; sensor 15 -> CT chip {}",
                 b.firmware_to_detector[0],b.firmware_to_detector[15]));
             lines.push("  Firmware sensor -> CT detector chip (four sensors per line):".into());
@@ -847,7 +1195,99 @@ impl CbctGeometry {
         self.experimental_profile_with_dimensions(true, [crate::rigid_fit::MagnetDimensions::SMALL; 3])
     }
 
+    /// Spatial geometry stays unaccepted until a person has reviewed the
+    /// region/detection overlay and, separately, any inferred chip sites.
+    pub fn experimental_profile_reviewed(
+        &self, allow_reviewed_cad: bool, dimensions: [crate::rigid_fit::MagnetDimensions; 3],
+        review: SpatialReview,
+    ) -> Result<crate::rigid_fit::RigidProfile, String> {
+        self.check_spatial_acceptance(review)?;
+        self.build_experimental_profile(allow_reviewed_cad, dimensions)
+    }
+
+    /// Legacy entry point. Spatial geometry is refused here because no
+    /// overlay review can be passed in.
     pub fn experimental_profile_with_dimensions(
+        &self, allow_reviewed_cad: bool, dimensions: [crate::rigid_fit::MagnetDimensions; 3],
+    ) -> Result<crate::rigid_fit::RigidProfile, String> {
+        self.check_spatial_acceptance(SpatialReview::default())?;
+        self.build_experimental_profile(allow_reviewed_cad, dimensions)
+    }
+
+    pub fn spatial_provenance(&self) -> Option<&SpatialProvenance> {
+        self.arrays.iter().find_map(|a|a.spatial.as_ref().map(|s|s.provenance.as_ref()))
+    }
+
+    /// Chip sites predicted from the lattice rather than measured.
+    pub fn inferred_chip_count(&self) -> usize {
+        self.arrays.iter().filter_map(|a|a.spatial.as_ref())
+            .map(|s|s.chip_direct.iter().filter(|d|!**d).count()).sum()
+    }
+
+    /// Add the spatial contract to an exported gk_cbct_detections_v1 replay so
+    /// that reloading it passes the same checks. No-op for legacy geometry.
+    pub fn augment_detector_replay(&self, replay: &mut serde_json::Value) {
+        let Some(p)=self.spatial_provenance() else { return };
+        replay["status"]=serde_json::json!("unreviewed");
+        replay["detector"]=serde_json::json!(p.detector);
+        replay["region_config_name"]=serde_json::json!(p.region_config_name);
+        replay["region_config_sha256"]=serde_json::json!(p.region_config_sha256);
+        replay["region_config_path"]=serde_json::json!(p.region_config_path);
+        replay["depth_method"]=serde_json::json!(p.depth_method);
+        replay["spatial_source_commit"]=serde_json::json!(p.source_commit);
+        replay["spatial_source_sha256"]=serde_json::json!(p.source_sha256);
+        let Some(objects)=replay.get_mut("objects").and_then(|o|o.as_array_mut()) else { return };
+        for object in objects {
+            let name=object["name"].as_str().unwrap_or_default().to_string();
+            if let Some(s)=self.arrays.iter().find(|a|a.name==name).and_then(|a|a.spatial.as_ref()) {
+                object["site_order"]=serde_json::json!("firmware_index");
+                object["chip_provenance"]=serde_json::json!(s.chip_direct.iter()
+                    .map(|d|if *d {"direct"} else {"inferred"}).collect::<Vec<_>>());
+                object["jst_dense_fraction"]=serde_json::json!({
+                    "toward_prior_jst":s.jst_toward_prior,"opposite":s.jst_opposite});
+                object["raw_to_lps"]=serde_json::json!(s.detector_raw_to_lps);
+                object["seed_method"]=serde_json::json!(s.seed_method);
+            }
+            if let Some(s)=self.magnets.iter().find(|m|m.name==name).and_then(|m|m.spatial.as_ref()) {
+                object["clear_of_region_boundary_6mm"]=serde_json::json!(true);
+                object["other_candidates_in_region"]=serde_json::json!(s.other_candidates_in_region);
+                object["center_spread_over_thresholds_mm"]=serde_json::json!(s.center_spread_over_thresholds_mm);
+            }
+        }
+    }
+
+    /// Unique key for operator review of THIS detection output.
+    pub fn review_key(&self) -> PathBuf { self.qc_directory.join("detections.json") }
+
+    pub fn check_spatial_acceptance(&self, review: SpatialReview) -> Result<(), String> {
+        let Some(provenance)=self.spatial_provenance() else { return Ok(()) };
+        if !review.overlay_reviewed {
+            return Err(format!(
+                "Spatially constrained CT: review the region and detection overlay before accepting geometry ({})",
+                provenance.overlay_png.display()));
+        }
+        let inferred=self.inferred_chip_count();
+        if inferred>0 && !review.inferred_chips_approved {
+            return Err(format!(
+                "{inferred} chip site(s) are lattice predictions (inferred), not CT measurements. Operator approval of inferred chips is required"));
+        }
+        Ok(())
+    }
+
+    /// Per-board direct/inferred listing in firmware order, for review.
+    pub fn chip_provenance_lines(&self) -> Vec<String> {
+        self.arrays.iter().filter_map(|a|a.spatial.as_ref().map(|s|{
+            let marks=s.chip_direct.iter().map(|d|if *d {'D'} else {'I'}).collect::<String>();
+            let inferred=s.chip_direct.iter().enumerate().filter(|(_,d)|!**d)
+                .map(|(i,_)|i.to_string()).collect::<Vec<_>>();
+            format!("{}: chips 0-15 {} ({} direct, inferred: {}); JST dense fraction {:.3} expected side / {:.3} opposite",
+                a.name,marks,16-inferred.len(),
+                if inferred.is_empty() {"none".into()} else {inferred.join(", ")},
+                s.jst_toward_prior,s.jst_opposite)
+        })).collect()
+    }
+
+    fn build_experimental_profile(
         &self, allow_reviewed_cad: bool, dimensions: [crate::rigid_fit::MagnetDimensions; 3],
     ) -> Result<crate::rigid_fit::RigidProfile, String> {
         if !dimensions.iter().all(|d| d.valid()) {
@@ -902,7 +1342,12 @@ impl CbctGeometry {
         }
         for array in &self.arrays {
             for (index,chip) in array.detected_chip_positions_lps_mm.iter().enumerate() {
-                lines.push(format_row("sensor_ct_detector_index",&array.name,index.to_string(),
+                let kind=match &array.spatial {
+                    Some(s) if s.chip_direct[index]=>"sensor_firmware_index_direct",
+                    Some(_)=>"sensor_firmware_index_INFERRED_lattice_prediction",
+                    None=>"sensor_ct_detector_index",
+                };
+                lines.push(format_row(kind,&array.name,index.to_string(),
                     *chip,self.rigid_origin_lps_mm));
             }
             if let Some(p)=array.pcb_center_cad_estimate_lps_mm {
@@ -937,15 +1382,35 @@ impl CbctGeometry {
             format!("Three-magnet rigid origin L/P/S: {:.3}, {:.3}, {:.3} mm",
                 self.rigid_origin_lps_mm[0], self.rigid_origin_lps_mm[1], self.rigid_origin_lps_mm[2]),
         ];
+        if let Some(s)=self.spatial_provenance() {
+            lines.push(format!("Spatial regions: {} (SHA-256 {}); depth {}; source {}",
+                s.region_config_name,s.region_config_sha256,s.depth_method,
+                s.source_commit.as_deref().unwrap_or("unrecorded")));
+            lines.push(format!("Region and detection overlay (REVIEW BEFORE ACCEPTING): {}",s.overlay_png.display()));
+            lines.push("Spatial detector does not search for a glass BB; zero BBs is expected.".into());
+        }
         for magnet in &self.magnets {
             let p = magnet.center_lps_mm;
             let d = magnet.offset_from_origin_mm;
             lines.push(format!("{}: magnet center L/P/S [{:.2}, {:.2}, {:.2}], rigid offset [{:+.2}, {:+.2}, {:+.2}] mm (axis unsigned)",
                 magnet.name,p[0],p[1],p[2],d[0],d[1],d[2]));
+            if let Some(s)=&magnet.spatial {
+                lines.push(format!("    Axis is the bloomed outline's long axis: UNRELIABLE near metal. Centre spread over thresholds {:.2} mm{}",
+                    s.center_spread_over_thresholds_mm,
+                    if s.other_candidates_in_region>0 {
+                        format!("; WARNING {} other candidate(s) inside the region, check the overlay",s.other_candidates_in_region)
+                    } else { String::new() }));
+            }
         }
         for array in &self.arrays {
             let p = array.center_lps_mm;
-            lines.push(format!("{}: {} CT-detected chips, center [{:.2}, {:.2}, {:.2}] LPS mm; grid RMS {:.3} mm (NOT firmware index order)",
+            let order=match &array.spatial {
+                Some(s)=>format!("FIRMWARE index order, {} direct / {} inferred",
+                    s.chip_direct.iter().filter(|d|**d).count(),
+                    s.chip_direct.iter().filter(|d|!**d).count()),
+                None=>"NOT firmware index order".into(),
+            };
+            lines.push(format!("{}: {} CT-detected chips, center [{:.2}, {:.2}, {:.2}] LPS mm; grid RMS {:.3} mm ({order})",
                 array.name,array.detected_chip_positions_lps_mm.len(),p[0],p[1],p[2],array.grid_rms_mm));
             if let Some(c)=array.pcb_center_cad_estimate_lps_mm {
                 lines.push(format!("  KiCad-predicted PCB center projected to chip plane: [{:.2}, {:.2}, {:.2}] mm; NOT CT-observed; {} JST footprint predictions available.",
@@ -1173,6 +1638,15 @@ fn validate_detector_report_source(
             variant.cli_value(),actual
         ));
     }
+    if variant==CbctDetectorVariant::Spatial {
+        let sources=source.get("spatial_source_sha256").and_then(|v|v.as_object());
+        let complete=sources.is_some_and(|map| map.len()==SPATIAL_SOURCES.len()
+            && SPATIAL_SOURCES.iter().all(|name|map.get(*name)
+                .and_then(|v|v.as_str()).is_some_and(is_sha256)));
+        if !complete || source.get("detector").and_then(|v|v.as_str())!=Some(SPATIAL_DETECTOR) {
+            return Err("Spatial CT detector omitted its detector name or vendored source SHA-256; no geometry imported.".into());
+        }
+    }
     if variant==CbctDetectorVariant::Hybrid {
         let hash=source.get("hybrid_source_sha256")
             .or_else(||source.get("importer_notebook_sha256"))
@@ -1212,6 +1686,21 @@ fn check_cbct_detector_compatibility(
             "DICOM detector version mismatch: the live app selected {}, but the script at {} does not support --detector-variant. Use this app repository's bundled app/python_cbct/cbct_detect.py or unset CBCT_DETECT_SCRIPT if it points to an older copy. No DICOM processed.",
             variant,script.display()
         ));
+    }
+    if variant == CbctDetectorVariant::Spatial {
+        if !help.contains("--regions") || !help.contains("spatial") {
+            return Err(format!(
+                "The detector at {} does not support the spatially constrained method. Use this app's bundled app/python_cbct. No DICOM processed; no fallback was performed.",
+                script.display()));
+        }
+        let folder=script.parent().unwrap_or_else(||Path::new("."));
+        for name in SPATIAL_SOURCES.iter().chain(["spatial_app_bridge.py"].iter()) {
+            if !folder.join(name).is_file() {
+                return Err(format!(
+                    "Spatial detector source missing: {}. No DICOM processed; no fallback was performed.",
+                    folder.join(name).display()));
+            }
+        }
     }
     // Hybrid was historically implemented outside Rust; fail with a clear
     // prerequisite message instead of pretending the Python module is native.
@@ -1256,7 +1745,31 @@ pub fn import_dicom_with_variant(
     variant: CbctDetectorVariant,
     progress: Arc<Mutex<ImportProgress>>
 ) -> Result<CbctGeometry, String> {
-    let detector_args=variant.python_args();
+    import_dicom_with_regions(scan,variant,None,progress)
+}
+
+/// `regions` is mandatory for the spatial detector and refused otherwise.
+/// Its SHA-256 is bound to the detector report before anything is imported.
+pub fn import_dicom_with_regions(
+    scan: &Path,
+    variant: CbctDetectorVariant,
+    regions: Option<&Path>,
+    progress: Arc<Mutex<ImportProgress>>
+) -> Result<CbctGeometry, String> {
+    let mut detector_args=variant.python_args();
+    let region_sha=match (variant.requires_regions(),regions) {
+        (true,None)=>return Err("The spatially constrained detector needs an explicit region file. Select one first; there is no default and no fallback.".into()),
+        (false,Some(_))=>return Err(format!("{variant} does not use a region file")),
+        (false,None)=>None,
+        (true,Some(path))=>{
+            let digest=crate::sha256::file_hex(path)
+                .map_err(|e|format!("Cannot read region file {}: {e}",path.display()))?;
+            detector_args.push("--regions".into());
+            detector_args.push(path.as_os_str().to_os_string());
+            record(&progress, format!("Region file: {} (SHA-256 {digest})",path.display()));
+            Some(digest)
+        }
+    };
     if !scan.exists() {
         return Err(format!("DICOM series or ZIP not found: {}", scan.display()));
     }
@@ -1348,6 +1861,13 @@ pub fn import_dicom_with_variant(
     // Never accept an experimental detector's result without matching provenance.
     if let Ok(ref report)=raw {
         validate_detector_report_source(variant,report)?;
+        if let Some(expected)=&region_sha {
+            let used=serde_json::from_str::<serde_json::Value>(report).ok()
+                .and_then(|v|v.get("region_config_sha256").and_then(|h|h.as_str()).map(str::to_ascii_lowercase));
+            if used.as_deref()!=Some(expected.as_str()) {
+                return Err(format!("Region file changed during detection (selected {expected}, detector used {used:?}); no geometry imported."));
+            }
+        }
     }
     if !status.success() {
         // Python returns code 1 for incomplete detection but still writes
@@ -1357,7 +1877,8 @@ pub fn import_dicom_with_variant(
             let validation=CbctGeometry::from_detector_json(
                 report,scan.to_path_buf(),result_dir.clone());
             if let Ok(ref geometry)=validation {
-                if geometry.markers.is_empty() {
+                // A nonzero spatial exit is never accepted.
+                if geometry.markers.is_empty() && variant!=CbctDetectorVariant::Spatial {
                     record(&progress,"WARNING: CT found 3 magnets and 48 chips but no glass BB; continuing without marker reconstruction.".into());
                     return Ok(geometry.clone());
                 }
@@ -1481,6 +2002,278 @@ pub(crate) mod tests {
         assert!(CbctGeometry::from_detector_json(
             &invalid.to_string(),"example.zip".into(),"qc".into()
         ).is_err());
+    }
+
+    /// Synthetic spatial report: three boards with documented GK mounting,
+    /// sites in firmware order (index = 4*column + row). No real scan data.
+    fn spatial_sample() -> serde_json::Value {
+        let boards=[
+            ("superior",[0.0,0.0,95.0],[1.0,0.0,0.0],[0.0,0.0,-1.0]),
+            ("left",[75.0,0.0,0.0],[0.0,0.0,1.0],[-1.0,0.0,0.0]),
+            ("right",[-75.0,0.0,0.0],[0.0,0.0,1.0],[1.0,0.0,0.0]),
+        ];
+        let mut objects=Vec::new();
+        for (name,center,up,normal) in boards {
+            let right=cross(up,normal);
+            let sites=(0..16).map(|i|{
+                let (c,r)=((i/4) as f64,(i%4) as f64);
+                let (x,y)=(4.5*(c-1.5),4.5*(r-1.5));
+                [center[0]+x*right[0]+y*up[0],center[1]+x*right[1]+y*up[1],center[2]+x*right[2]+y*up[2]]
+            }).collect::<Vec<_>>();
+            objects.push(serde_json::json!({
+                "kind":"array","name":format!("array_{name}"),"center_lps_mm":center,
+                "chip_grid_lps_mm":sites,"site_order":"firmware_index",
+                "chip_provenance":vec!["direct";16],"grid_rms_mm":0.08,
+                "board_normal_lps":normal,
+                "raw_to_lps":[[-up[0],right[0],normal[0]],[-up[1],right[1],normal[1]],[-up[2],right[2],normal[2]]],
+                "seed_method":"board_outline",
+                "jst_dense_fraction":{"toward_prior_jst":0.16,"opposite":0.0},
+            }));
+        }
+        for (name,center) in [("left",[60.0,0.0,0.0]),("right",[-60.0,0.0,0.0]),("superior",[0.0,0.0,80.0])] {
+            objects.push(serde_json::json!({
+                "kind":"magnet","name":format!("magnet_{name}"),"center_lps_mm":center,
+                "unsigned_axis_lps":[1.0,0.0,0.0],"clear_of_region_boundary_6mm":true,
+                "other_candidates_in_region":0,"center_spread_over_thresholds_mm":0.04,
+            }));
+        }
+        serde_json::json!({
+            "format":"gk_cbct_detections_v1","coordinate_frame":"DICOM_LPS_mm",
+            "detector":"spatially_constrained_v1","selected_detector_variant":"spatial",
+            "depth_method":"weighted","region_config_name":"synthetic setup",
+            "region_config_sha256":"c".repeat(64),
+            "spatial_source_commit":"6c8aca9076fb0304293a63dd2d2c26e243086b8d",
+            "spatial_source_sha256":{"spatial_regions.py":"1".repeat(64),
+                "grid_pose.py":"2".repeat(64),"cbct_detect_spatial.py":"3".repeat(64)},
+            "spatial_blockers":[],
+            "frame_of_reference_uid":"1.2.3.spatial","status":"unreviewed","requires_review":true,
+            "counts":{"array":3,"magnet":3,"bb":0},"objects":objects,
+        })
+    }
+
+    fn parse(report: &serde_json::Value) -> Result<CbctGeometry,String> {
+        CbctGeometry::from_detector_json(&report.to_string(),"scan.zip".into(),"qc_dir".into())
+    }
+
+    const REVIEWED: SpatialReview=SpatialReview{overlay_reviewed:true,inferred_chips_approved:false};
+
+    #[test]
+    fn spatial_is_an_explicit_fourth_choice_and_legacy_list_is_unchanged() {
+        assert_eq!(CbctDetectorVariant::ALL.len(),3);
+        assert_eq!(CbctDetectorVariant::SELECTABLE[..3],CbctDetectorVariant::ALL);
+        assert_eq!(CbctDetectorVariant::SELECTABLE[3],CbctDetectorVariant::Spatial);
+        assert_eq!(CbctDetectorVariant::default(),CbctDetectorVariant::Optimized);
+        assert!(CbctDetectorVariant::Spatial.requires_regions());
+        assert!(!CbctDetectorVariant::ALL.iter().any(|v|v.requires_regions()));
+        let args=CbctDetectorVariant::Spatial.python_args();
+        assert_eq!(args.iter().map(|a|a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            ["--detector-variant","spatial"]);
+    }
+
+    #[test]
+    fn spatial_import_needs_a_region_file_and_legacy_refuses_one() {
+        let progress=Arc::new(Mutex::new(ImportProgress::default()));
+        let missing=import_dicom_with_regions(Path::new("absent.zip"),CbctDetectorVariant::Spatial,None,progress.clone());
+        assert!(missing.unwrap_err().contains("explicit region file"));
+        let extra=import_dicom_with_regions(Path::new("absent.zip"),CbctDetectorVariant::Optimized,
+            Some(Path::new("r.json")),progress);
+        assert!(extra.unwrap_err().contains("does not use a region file"));
+    }
+
+    #[test]
+    fn spatial_report_source_must_carry_vendored_digests() {
+        let good=spatial_sample().to_string();
+        assert!(validate_detector_report_source(CbctDetectorVariant::Spatial,&good).is_ok());
+        assert!(validate_detector_report_source(CbctDetectorVariant::Optimized,&good).is_err());
+        let mut missing=spatial_sample();
+        missing["spatial_source_sha256"].as_object_mut().unwrap().remove("grid_pose.py");
+        assert!(validate_detector_report_source(CbctDetectorVariant::Spatial,&missing.to_string()).is_err());
+        let legacy=serde_json::json!({"selected_detector_variant":"optimized"}).to_string();
+        assert!(validate_detector_report_source(CbctDetectorVariant::Spatial,&legacy).is_err());
+    }
+
+    #[test]
+    fn spatial_firmware_order_is_verified_not_remapped() {
+        let geometry=parse(&spatial_sample()).unwrap();
+        assert!(geometry.markers.is_empty());
+        assert_eq!(geometry.selected_detector_variant,"spatial");
+        for strict in [false,true] {
+            let boards=geometry.register_ct_boards_v2_internal(strict).unwrap();
+            for board in &boards {
+                assert_eq!(board.firmware_to_detector,std::array::from_fn::<usize,16,_>(|i|i));
+                let array=geometry.arrays.iter().find(|a|a.name==board.detection_name).unwrap();
+                assert_eq!(board.sensors_lps_mm,array.detected_chip_positions_lps_mm);
+                let reported=array.spatial.as_ref().unwrap().detector_raw_to_lps.unwrap();
+                for (a,b) in board.raw_to_lps.iter().flatten().zip(reported.iter().flatten()) {
+                    assert!((a-b).abs()<1e-9);
+                }
+                assert!(board.geometric_rms_mm<1e-9);
+            }
+        }
+        let preview=geometry.registration_review_cad_preview().unwrap();
+        assert!(preview.contains("SPATIALLY CONSTRAINED DETECTOR"));
+        assert!(preview.contains("regions.png"));
+        assert!(preview.contains("DDDDDDDDDDDDDDDD"));
+        let summary=geometry.summary();
+        assert!(summary.contains("UNRELIABLE near metal"));
+        assert!(summary.contains("FIRMWARE index order, 16 direct / 0 inferred"));
+        assert!(summary.contains("zero BBs is expected"));
+        assert!(geometry.coordinates_csv().contains("sensor_firmware_index_direct"));
+    }
+
+    #[test]
+    fn spatial_geometry_is_refused_until_overlay_review_then_inferred_approval() {
+        let dims=crate::rigid_fit::MagnetDimensions::GK_DEFAULT;
+        let geometry=parse(&spatial_sample()).unwrap();
+        assert!(geometry.experimental_profile_with_dimensions(true,dims).unwrap_err().contains("overlay"));
+        assert!(geometry.experimental_profile_reviewed(true,dims,SpatialReview::default()).is_err());
+        assert!(geometry.experimental_profile_reviewed(true,dims,REVIEWED).is_ok());
+
+        let mut report=spatial_sample();
+        report["objects"][1]["chip_provenance"][3]=serde_json::json!("inferred");
+        report["objects"][1]["chip_provenance"][9]=serde_json::json!("inferred");
+        let inferred=parse(&report).unwrap();
+        assert_eq!(inferred.inferred_chip_count(),2);
+        assert!(inferred.experimental_profile_reviewed(true,dims,REVIEWED).unwrap_err().contains("inferred"));
+        let approved=SpatialReview{overlay_reviewed:true,inferred_chips_approved:true};
+        assert!(inferred.experimental_profile_reviewed(true,dims,approved).is_ok());
+        assert!(inferred.chip_provenance_lines()[1].contains("inferred: 3, 9"));
+        assert!(inferred.coordinates_csv().contains("sensor_firmware_index_INFERRED"));
+        // Legacy geometry is unaffected by the spatial review gate.
+        let legacy=CbctGeometry::from_detector_json(&sample(),"x.zip".into(),"qc".into()).unwrap();
+        assert!(legacy.check_spatial_acceptance(SpatialReview::default()).is_ok());
+    }
+
+    #[test]
+    fn spatial_report_contract_fails_closed() {
+        let cases:Vec<(&str,Box<dyn Fn(&mut serde_json::Value)>)>=vec![
+            ("magnet near region edge",Box::new(|r|r["objects"][3]["clear_of_region_boundary_6mm"]=false.into())),
+            ("boundary check missing",Box::new(|r|{r["objects"][4].as_object_mut().unwrap().remove("clear_of_region_boundary_6mm");})),
+            ("missing magnet",Box::new(|r|{r["objects"].as_array_mut().unwrap().pop();})),
+            ("missing board",Box::new(|r|{r["objects"].as_array_mut().unwrap().remove(0);})),
+            ("site order undeclared",Box::new(|r|{r["objects"][0].as_object_mut().unwrap().remove("site_order");})),
+            ("provenance label unknown",Box::new(|r|r["objects"][0]["chip_provenance"][0]="maybe".into())),
+            ("provenance too short",Box::new(|r|{r["objects"][0]["chip_provenance"].as_array_mut().unwrap().pop();})),
+            ("connector evidence missing",Box::new(|r|{r["objects"][2].as_object_mut().unwrap().remove("jst_dense_fraction");})),
+            ("PCB centre annotation",Box::new(|r|r["objects"][0]["board_center_lps_mm"]=serde_json::json!([0.,0.,0.]))),
+            ("region digest missing",Box::new(|r|{r.as_object_mut().unwrap().remove("region_config_sha256");})),
+            ("source digests missing",Box::new(|r|{r.as_object_mut().unwrap().remove("spatial_source_sha256");})),
+            ("detector blocker",Box::new(|r|r["spatial_blockers"]=serde_json::json!(["magnet_left: near edge"]))),
+            ("half-maximum depth",Box::new(|r|r["depth_method"]="half_max".into())),
+            ("wrong detector",Box::new(|r|r["detector"]="unrestricted".into())),
+            ("incomplete status",Box::new(|r|r["status"]="incomplete_detection".into())),
+            ("unexpected BB",Box::new(|r|r["objects"].as_array_mut().unwrap().push(serde_json::json!(
+                {"kind":"bb","name":"glass_bb","center_lps_mm":[0.,0.,0.]})))),
+        ];
+        assert!(parse(&spatial_sample()).is_ok());
+        for (label,change) in cases {
+            let mut report=spatial_sample();
+            change(&mut report);
+            assert!(parse(&report).is_err(),"{label} was accepted");
+        }
+        // Spatial fields on a legacy report, or a spatial detector mislabelled as legacy.
+        let mut legacy:serde_json::Value=serde_json::from_str(&sample()).unwrap();
+        legacy["objects"][1]["site_order"]="firmware_index".into();
+        assert!(parse(&legacy).is_err());
+        let mut mislabelled=spatial_sample();
+        mislabelled["selected_detector_variant"]="optimized".into();
+        assert!(parse(&mislabelled).is_err());
+    }
+
+    #[test]
+    fn spatial_registration_rejects_ambiguity_and_wrong_order() {
+        let register=|report:&serde_json::Value|parse(report).unwrap().register_ct_boards_v2().map(|_|());
+        let mut ambiguous=spatial_sample();
+        ambiguous["objects"][1]["jst_dense_fraction"]=serde_json::json!({"toward_prior_jst":0.16,"opposite":0.05});
+        assert!(register(&ambiguous).unwrap_err().contains("ambiguous"));
+        let mut weak=spatial_sample();
+        weak["objects"][0]["jst_dense_fraction"]=serde_json::json!({"toward_prior_jst":0.02,"opposite":0.0});
+        assert!(register(&weak).unwrap_err().contains("ambiguous"));
+        // Two sites swapped while still claiming firmware order.
+        let mut swapped=spatial_sample();
+        let grid=swapped["objects"][2]["chip_grid_lps_mm"].as_array_mut().unwrap();
+        grid.swap(0,5);
+        assert!(register(&swapped).unwrap_err().contains("array_right"));
+        // Rows reversed: lattice points toward the JST instead of away from it.
+        let mut reversed=spatial_sample();
+        let grid=reversed["objects"][0]["chip_grid_lps_mm"].as_array_mut().unwrap();
+        for column in grid.chunks_mut(4) { column.reverse(); }
+        assert!(register(&reversed).unwrap_err().contains("JST side"));
+        // Columns mirrored: wrong handedness for the chip face.
+        let mut mirrored=spatial_sample();
+        let grid=mirrored["objects"][1]["chip_grid_lps_mm"].as_array_mut().unwrap();
+        let copy=grid.clone();
+        for c in 0..4 { for r in 0..4 { grid[4*c+r]=copy[4*(3-c)+r].clone(); } }
+        assert!(register(&mirrored).unwrap_err().contains("handedness"));
+        // Chip face opposite to the documented mounting.
+        let mut flipped=spatial_sample();
+        flipped["objects"][2]["board_normal_lps"]=serde_json::json!([-1.0,0.0,0.0]);
+        assert!(register(&flipped).unwrap_err().contains("mounting"));
+        // Detector axes inconsistent with its own lattice.
+        let mut axes=spatial_sample();
+        axes["objects"][0]["raw_to_lps"]=serde_json::json!([[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]);
+        assert!(register(&axes).unwrap_err().contains("raw-to-LPS"));
+    }
+
+    #[test]
+    fn spatial_provenance_survives_calibration_export_round_trip() {
+        let geometry=parse(&spatial_sample()).unwrap();
+        // Mirrors the export's detector_replay before augmentation.
+        let mut replay=serde_json::json!({
+            "format":"gk_cbct_detections_v1","coordinate_frame":"DICOM_LPS_mm",
+            "frame_of_reference_uid":geometry.frame_uid,
+            "selected_detector_variant":geometry.selected_detector_variant,
+            "status":"unreviewed_optional_bb_absent","requires_review":true,
+            "objects":geometry.magnets.iter().map(|m|serde_json::json!({
+                "kind":"magnet","name":m.name,"center_lps_mm":m.center_lps_mm,
+                "unsigned_axis_lps":m.unsigned_axis_lps}))
+                .chain(geometry.arrays.iter().map(|a|serde_json::json!({
+                "kind":"array","name":a.name,"center_lps_mm":a.center_lps_mm,
+                "chip_grid_lps_mm":a.detected_chip_positions_lps_mm,"grid_rms_mm":a.grid_rms_mm,
+                "board_center_lps_mm":a.pcb_center_lps_mm,"board_center_source":a.board_center_source,
+                "board_normal_lps":a.chip_face_normal_lps}))).collect::<Vec<_>>(),
+        });
+        assert!(parse(&replay).is_err());
+        geometry.augment_detector_replay(&mut replay);
+        let reloaded=parse(&replay).unwrap();
+        assert_eq!(reloaded.spatial_provenance().map(|p|&p.region_config_sha256),
+                   geometry.spatial_provenance().map(|p|&p.region_config_sha256));
+        assert_eq!(reloaded.register_ct_boards_v2().unwrap().len(),3);
+    }
+
+    /// Private archive acceptance, run manually: every `*/detections.json`
+    /// under GK_SPATIAL_ARCHIVE_DIR must import, register in verified firmware
+    /// order and pass the review gate. No scan data is stored in the repository.
+    #[test]
+    #[ignore]
+    fn private_spatial_archive_outputs_import_and_register() {
+        let Some(root)=std::env::var_os("GK_SPATIAL_ARCHIVE_DIR") else {
+            panic!("set GK_SPATIAL_ARCHIVE_DIR");
+        };
+        let mut seen=0;
+        for entry in std::fs::read_dir(root).unwrap() {
+            let dir=entry.unwrap().path();
+            let report=dir.join("detections.json");
+            if !report.is_file() { continue; }
+            let raw=std::fs::read_to_string(&report).unwrap();
+            validate_detector_report_source(CbctDetectorVariant::Spatial,&raw).unwrap();
+            let geometry=CbctGeometry::from_detector_json(&raw,dir.clone(),dir.clone())
+                .unwrap_or_else(|e|panic!("{}: {e}",dir.display()));
+            assert!(geometry.spatial_provenance().unwrap().overlay_png.is_file());
+            for strict in [false,true] {
+                let boards=geometry.register_ct_boards_v2_internal(strict)
+                    .unwrap_or_else(|e|panic!("{}: {e}",dir.display()));
+                assert!(boards.iter().all(|b|b.firmware_to_detector==std::array::from_fn::<usize,16,_>(|i|i)));
+            }
+            let dims=crate::rigid_fit::MagnetDimensions::GK_DEFAULT;
+            assert!(geometry.experimental_profile_with_dimensions(true,dims).is_err());
+            let review=SpatialReview{overlay_reviewed:true,inferred_chips_approved:geometry.inferred_chip_count()>0};
+            geometry.experimental_profile_reviewed(true,dims,review).unwrap();
+            println!("{}: imported, {} inferred chips, RMS {:?}",dir.display(),geometry.inferred_chip_count(),
+                geometry.register_ct_boards_v2().unwrap().iter().map(|b|format!("{:.3}",b.geometric_rms_mm)).collect::<Vec<_>>());
+            seen+=1;
+        }
+        assert!(seen>0,"no detections.json found");
     }
 
     fn partial_board_detection(missing: &str) -> String {

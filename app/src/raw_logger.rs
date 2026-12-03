@@ -10,7 +10,7 @@ use data_transfer::rpc::BoardFrame;
 use postcard::experimental::max_size::MaxSize;
 
 pub(crate) const MAGIC: &[u8; 8] = b"MLXBF002";
-const QUEUE_FRAMES: usize = 65_536;
+pub(crate) const QUEUE_FRAMES: usize = 65_536;
 const BATCH_FRAMES: usize = 128;
 const BATCH_WAIT: Duration = Duration::from_millis(10);
 
@@ -22,12 +22,32 @@ pub(crate) struct LogStats {
     pub queue_drops: u64,
     pub writer_unavailable: u64,
     pub upstream_missing: u64,
+    /// Largest number of accepted-but-unwritten frames seen this session,
+    /// sampled at every enqueue (the moment the backlog can grow).
+    pub queue_high_water: u64,
 }
 
 impl LogStats {
     pub fn pending(&self) -> u64 {
         self.accepted - self.written
     }
+}
+
+/// Measured from Stop Logging (ingress closed) to the writer thread's own
+/// timestamps, not estimated from throughput.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrainReport {
+    pub pending_at_stop: u64,
+    /// Stop until the last queued frame was written and flushed.
+    pub write_drain: Duration,
+    /// Stop until the final disk sync returned.
+    pub total_drain: Duration,
+}
+
+#[derive(Default)]
+struct WriterTiming {
+    writes_done: Option<Instant>,
+    finished: Option<Instant>,
 }
 
 /// The acquisition stream offers frames here before queuing UI work.
@@ -62,7 +82,10 @@ impl LogIngress {
             }
         }
         match queue.sender.try_send(frame.clone()) {
-            Ok(()) => stats.accepted += 1,
+            Ok(()) => {
+                stats.accepted += 1;
+                stats.queue_high_water = stats.queue_high_water.max(stats.pending());
+            }
             Err(TrySendError::Full(_)) => stats.queue_drops += 1,
             Err(TrySendError::Disconnected(_)) => stats.writer_unavailable += 1,
         }
@@ -81,6 +104,8 @@ pub(crate) struct RawLogger {
     stats: Arc<Mutex<LogStats>>,
     rate_sample: (Instant, u64),
     pub frames_per_second: f64,
+    timing: Arc<Mutex<WriterTiming>>,
+    stopped: Option<(Instant, u64)>,
 }
 
 impl RawLogger {
@@ -94,15 +119,21 @@ impl RawLogger {
             ..Default::default()
         }));
         let shared = stats.clone();
+        let timing = Arc::new(Mutex::new(WriterTiming::default()));
+        let clock = timing.clone();
         let (sender, receiver) = mpsc::sync_channel(QUEUE_FRAMES);
         let worker = thread::Builder::new()
             .name("raw-hall-writer".into())
             .spawn(move || {
                 let mut file = file;
-                write_batches(&mut file, receiver, &shared).and_then(|()| {
+                let written = write_batches(&mut file, receiver, &shared);
+                clock.lock().unwrap().writes_done = Some(Instant::now());
+                let result = written.and_then(|()| {
                     file.sync_data()
                         .map_err(|error| format!("Final sync: {error}"))
-                })
+                });
+                clock.lock().unwrap().finished = Some(Instant::now());
+                result
             })?;
         *slot = Some(ActiveQueue {
             sender,
@@ -116,11 +147,24 @@ impl RawLogger {
             stats,
             rate_sample: (Instant::now(), 0),
             frames_per_second: 0.0,
+            timing,
+            stopped: None,
         })
     }
 
     pub fn snapshot(&self) -> LogStats {
         *self.stats.lock().unwrap()
+    }
+
+    /// Available once the writer has finished after Stop Logging.
+    pub fn drain_report(&self) -> Option<DrainReport> {
+        let (stopped, pending_at_stop) = self.stopped?;
+        let timing = self.timing.lock().unwrap();
+        Some(DrainReport {
+            pending_at_stop,
+            write_drain: timing.writes_done?.saturating_duration_since(stopped),
+            total_drain: timing.finished?.saturating_duration_since(stopped),
+        })
     }
 
     pub fn poll(&mut self) -> Option<Result<(), String>> {
@@ -144,6 +188,13 @@ impl RawLogger {
             .is_some_and(|queue| Arc::ptr_eq(&queue.stats, &self.stats))
         {
             slot.take();
+            // Holding the ingress lock: no frame can be accepted after this.
+            // A writer that already ended (error) has no drain to measure.
+            if self.stopped.is_none()
+                && self.worker.as_ref().is_some_and(|w| !w.is_finished())
+            {
+                self.stopped = Some((Instant::now(), self.snapshot().pending()));
+            }
         }
     }
 
@@ -208,6 +259,22 @@ pub(crate) fn encode_record(out: &mut Vec<u8>, frame: &BoardFrame) -> Result<(),
     out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
     out.extend_from_slice(encoded);
     Ok(())
+}
+
+/// Acquisition-linked logger diagnostics: one JSON line per session event,
+/// appended beside the recording so it survives a crash after start.
+pub(crate) fn diagnostics_path(log: &Path) -> std::path::PathBuf {
+    let mut path = log.as_os_str().to_os_string();
+    path.push(".logger.jsonl");
+    path.into()
+}
+
+pub(crate) fn append_diagnostics(log: &Path, record: &serde_json::Value) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(diagnostics_path(log))?;
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
+    file.sync_data()
 }
 
 pub(crate) fn create_new_log(path: &Path) -> io::Result<File> {
@@ -285,6 +352,61 @@ mod tests {
             ),
             (1, 2, 2, 1)
         );
+    }
+
+    #[test]
+    fn queue_high_water_mark_tracks_peak_backlog_not_current_depth() {
+        let ingress = LogIngress::default();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let stats = Arc::new(Mutex::new(LogStats::default()));
+        *ingress.0.lock().unwrap() = Some(ActiveQueue {
+            sender: tx,
+            stats: stats.clone(),
+            previous_ids: [None; 3],
+        });
+        for frame_id in 0..5 {
+            ingress.offer(&BoardFrame { frame_id, ..Default::default() });
+        }
+        assert_eq!(stats.lock().unwrap().queue_high_water, 5);
+        // The writer catches up; the peak is retained.
+        for _ in 0..5 {
+            rx.recv().unwrap();
+        }
+        stats.lock().unwrap().written = 5;
+        ingress.offer(&BoardFrame { frame_id: 5, ..Default::default() });
+        let s = *stats.lock().unwrap();
+        assert_eq!((s.pending(), s.queue_high_water), (1, 5));
+    }
+
+    #[test]
+    fn drain_is_measured_from_stop_to_writer_completion() {
+        let dir = std::env::temp_dir().join(format!("raw_logger_drain_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drain.bin");
+        let _ = std::fs::remove_file(&path);
+        let ingress = LogIngress::default();
+        let mut logger = RawLogger::start(create_new_log(&path).unwrap(), 8, ingress.clone()).unwrap();
+        for frame_id in 0..300 {
+            ingress.offer(&BoardFrame { frame_id, ..Default::default() });
+        }
+        assert!(logger.drain_report().is_none());
+        logger.stop();
+        let before = Instant::now();
+        logger.join().unwrap();
+        let elapsed = before.elapsed();
+        let report = logger.drain_report().unwrap();
+        let stats = logger.snapshot();
+        assert_eq!((stats.written, stats.pending()), (300, 0));
+        assert!(stats.queue_high_water >= 1 && stats.queue_high_water <= 300);
+        assert!(report.pending_at_stop <= 300);
+        assert!(report.write_drain <= report.total_drain);
+        assert!(report.total_drain <= elapsed + Duration::from_millis(50));
+        let record = serde_json::json!({"event": "close", "queue_high_water": stats.queue_high_water});
+        append_diagnostics(&path, &record).unwrap();
+        append_diagnostics(&path, &record).unwrap();
+        let text = std::fs::read_to_string(diagnostics_path(&path)).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

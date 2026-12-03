@@ -1,0 +1,22 @@
+{
+  "format": "gk_ct_spatial_regions_v1",
+  "coordinate_frame": "DICOM_LPS_mm",
+  "units": "mm",
+  "name": "Esprit CBCT, metal rotation stage, three receiver boards, 2026-12-01 setup",
+  "provenance": "Boxes drawn by the experiment lead from maximum-intensity projections of CBCT D and E (2026-12-01, Esprit CBCT fixed machine frame). Hall recordings, HDMM and fitted poses were not consulted. Magnet boxes hold the D and E positions with clearance; check them before reuse with larger stage travel.",
+  "thresholds": {"board_hu": 2300, "magnet_hu": 4000},
+  "boards": {
+    "left": {"include": [{"shape": "box", "min": [197, -155, -135], "max": [213, -95, -60]}]},
+    "right": {"include": [{"shape": "box", "min": [-11, -155, -135], "max": [13, -100, -60]}]},
+    "superior": {"include": [{"shape": "box", "min": [90, -100, 10], "max": [125, -45, 50]}]}
+  },
+  "magnets": {
+    "left": {"include": [{"shape": "box", "min": [172, -150, -108], "max": [197, -115, -65]}]},
+    "right": {"include": [{"shape": "box", "min": [12, -150, -105], "max": [40, -110, -60]}]},
+    "superior": {"include": [{"shape": "box", "min": [85, -120, -8], "max": [135, -82, 29]}]}
+  },
+  "exclude": [
+    {"shape": "box", "label": "metal rotation stage (D and E envelope)", "min": [68, -215, -160], "max": [171, -44, -34]},
+    {"shape": "box", "label": "cable junction box", "min": [10, -80, -160], "max": [55, -44, -110]}
+  ]
+}

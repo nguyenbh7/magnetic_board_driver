@@ -1,0 +1,6 @@
+# Vendored spatial detector sources are verified by SHA-256 at run time
+# (spatial_app_bridge.py). Keep their bytes identical on every checkout.
+spatial_regions.py -text
+grid_pose.py -text
+cbct_detect_spatial.py -text
+region_configs/*.json -text

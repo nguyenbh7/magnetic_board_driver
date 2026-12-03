@@ -437,15 +437,30 @@ def main():
     parser.add_argument('scan', type=Path, help='DICOM series folder, .zip, or NIfTI file')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--no-qc', action='store_true', help='Skip PNG images and label NIfTI')
-    parser.add_argument('--detector-variant', choices=('original','hybrid','optimized'),
+    parser.add_argument('--detector-variant', choices=('original','hybrid','optimized','spatial'),
                         default='optimized',
-                        help='Original non-accelerated pipeline, Hybrid board detector, or Optimized maintained pipeline')
+                        help='Original non-accelerated pipeline, Hybrid board detector, Optimized maintained '
+                             'pipeline, or Spatially constrained (requires --regions)')
+    parser.add_argument('--regions', type=Path,
+                        help='Spatially constrained only: explicit LPS region JSON. There is no default.')
     parser.add_argument('--probe-complete-superior', action='store_true',
                         help='Also test chip-first recovery on an accepted superior array (research QC only)')
     parser.add_argument('--no-chip-first-board-rescue', '--no-superior-rescue',
                         dest='no_chip_first_board_rescue',action='store_true',
                         help='Disable generic 4x4 chip-first fallback for any missing GK board; keep original detector result')
     args = parser.parse_args()
+    if args.detector_variant == 'spatial':
+        # Separate, explicitly selected path. No fallback to another detector.
+        if args.regions is None:
+            parser.error('--regions is required for the spatially constrained detector')
+        import spatial_app_bridge
+        result = spatial_app_bridge.run(args.scan, args.regions, args.output)
+        if result['status'] != 'unreviewed' or result['spatial_blockers']:
+            raise SystemExit('Spatial detection incomplete or blocked: inspect regions.png and '
+                             'detections.json, do not build a live profile.')
+        return
+    if args.regions is not None:
+        parser.error('--regions applies only to --detector-variant spatial')
     speed = configure_speed_mode(args.detector_variant)
     hybrid_source_sha256 = None
     if args.detector_variant == 'hybrid':
