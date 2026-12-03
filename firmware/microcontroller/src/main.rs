@@ -235,6 +235,7 @@ async fn main(spawner: Spawner) {
         core::array::from_fn(|_| I2cDevice::new(i2c_bus3))
     };
 
+    info!("Initializing Hall sensor groups");
     let sensor_groups = {
         let sensor_builders_a: [_; 16] = core::array::from_fn(|i| SensorBuilder::new_stm(0x0C+(i as u8), SENSOR_POSITIONS_MM[i]));
         let sensor_builders_b: [_; 16] = core::array::from_fn(|i| SensorBuilder::new_stm(0x0C+(i as u8), SENSOR_POSITIONS_MM[i]));
@@ -250,6 +251,7 @@ async fn main(spawner: Spawner) {
 
     
     
+    info!("Hall sensor initialization complete");
     let impls = STORAGE.init(uart_rx, uart_tx);
     match impls {
         Some(_) => {},
@@ -274,6 +276,7 @@ async fn main(spawner: Spawner) {
     let vkk = dispatcher.min_key_len();
     let mut server: AppServer =
         Server::new(tx_impl, rx_impl, PACKET_RX_BUF.take(), dispatcher, vkk);
+    info!("Hall RPC ready");
     loop {
         let _ = server.run().await;
 

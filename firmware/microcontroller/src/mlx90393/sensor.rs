@@ -11,7 +11,7 @@ use data_transfer::memory::{Gain, HallConf, Res3D, Resolution, TemperatureCompen
 //use bitvec::prelude::*;
 use defmt::{info, Format};
 //use embassy_stm32::i2c::Error;
-use embassy_time::Timer;
+use embassy_time::{with_timeout, Duration, Timer};
 //use embedded_hal::digital::v2::InputPin;
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::i2c::I2c;
@@ -109,8 +109,10 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
     async fn checked_register<const R: u8>(&mut self) -> Result<Register<R>, MlxRegisterStatus> {
         let command = Command::read_register(R);
         let mut reply = command.read_buffer();
-        self.i2c.write_read(self.address, &command.write_command(), &mut reply)
-            .await.map_err(|_| MlxRegisterStatus::BusError)?;
+        let request = command.write_command();
+        with_timeout(Duration::from_millis(30), self.i2c.write_read(self.address, &request, &mut reply))
+            .await.map_err(|_| MlxRegisterStatus::BusError)?
+            .map_err(|_| MlxRegisterStatus::BusError)?;
         let [status, hi, lo] = reply;
         if Status::from_u8(&status).error {
             return Err(MlxRegisterStatus::SensorError);
@@ -121,12 +123,11 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
     async fn checked_write(&mut self, address: u8, value: u16) -> bool {
         let command = Command::write_register(value.to_be_bytes(), address);
         let mut reply = command.read_buffer();
-        if self.i2c.write(self.address, &command.write_command()).await.is_err() {
-            return false;
-        }
-        Timer::after_millis(20).await;
-        self.i2c.read(self.address, &mut reply).await.is_ok()
-            && !Status::from_u8(&reply[0]).error
+        let request = command.write_command();
+        let exchanged = with_timeout(Duration::from_millis(30),
+            self.i2c.write_read(self.address, &request, &mut reply)).await;
+        Timer::after_millis(2).await;
+        matches!(exchanged, Ok(Ok(()))) && !Status::from_u8(&reply[0]).error
     }
 
     async fn snapshot(&mut self, index: u8) -> MlxSensorConfig {
@@ -195,12 +196,12 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
         let commands = command.write_command();
         let mut buffer = command.read_buffer();
 
-        match self.i2c.write_read(self.address, &commands, &mut buffer).await {
-            Ok(()) => {
+        match with_timeout(Duration::from_millis(30), self.i2c.write_read(self.address, &commands, &mut buffer)).await {
+            Ok(Ok(())) => {
                 let status = Status::from_u8(&buffer[0]);
                 !status.error
             }
-            Err(_) => false,
+            _ => false,
         }
     }
 
@@ -254,7 +255,7 @@ impl<I: I2c, P: Wait> MLX90393<I, Option<P>> {
 
         //let transaction = self.i2c.transaction(self.address, &mut operations).await;
 
-        if self.i2c.write_read(self.address, &commands, &mut buffer).await.is_err() {
+        if !matches!(with_timeout(Duration::from_millis(30), self.i2c.write_read(self.address, &commands, &mut buffer)).await, Ok(Ok(()))) {
             buffer[0] = 0x10;
         }
         let status = Status::from_u8(&buffer[0]);
