@@ -31,11 +31,13 @@ def verify_sidecar(config, gain, res):
 def stationary(capture, read_recording):
     rows = []
     means = {}
+    distributions = []
     for (gain, res), lsb in MICROTESLA_PER_COUNT.items():
         path = capture / f"gain{gain}_res{res}.bin"
         verify_sidecar(json.loads(Path(str(path) + ".mlx.json").read_text()), gain, res)
         recording = read_recording(path)
         means[gain, res] = []
+        sensor_noise = []
         for board in np.unique(recording.board_id):
             selected = recording.board_id == board
             field = recording.field_mt[selected] * 1000
@@ -48,6 +50,8 @@ def stationary(capture, read_recording):
             design = np.stack([np.ones(len(elapsed)), elapsed - elapsed.mean()], axis=1)
             trend = design @ np.linalg.lstsq(design, field.reshape(len(field), -1), rcond=None)[0]
             detrended = field - trend.reshape(field.shape)
+            noise = detrended.std(axis=0, ddof=1)
+            sensor_noise.append(noise)
             count = field / np.asarray(lsb)
             for axis, label in enumerate("XYZ"):
                 rows.append({
@@ -57,12 +61,18 @@ def stationary(capture, read_recording):
                     "lsb_uT": lsb[axis], "quantization_sd_uT_uniform": lsb[axis]/np.sqrt(12),
                     "lattice_match": np.mean(np.abs(count[..., axis] - np.rint(count[..., axis])) < 0.004),
                     "median_sensor_sd_uT": np.median(field[..., axis].std(axis=0, ddof=1)),
-                    "median_detrended_sensor_sd_uT": np.median(detrended[..., axis].std(axis=0, ddof=1)),
+                    "median_detrended_sensor_sd_uT": np.median(noise[:, axis]),
                     "median_sensor_abs_mean_uT": np.median(np.abs(values[:, axis])),
                     "max_abs_counts": np.abs(count[..., axis]).max(),
                     "median_temperature_c": np.median(temps),
                     "median_temperature_change_c": np.median(temps[-30:] - temps[:30]),
                 })
+        p50, p95 = np.quantile(np.concatenate(sensor_noise), (0.5, 0.95), axis=0)
+        for axis, median, upper in zip("XYZ", p50, p95):
+            distributions.append({
+                "gain": gain, "resolution": res, "axis": axis,
+                "median_sensor_sd_uT": median, "p95_sensor_sd_uT": upper,
+            })
     table = pd.DataFrame(rows)
     reference = np.asarray(means[7, 0])
     for mode, values in means.items():
@@ -71,7 +81,7 @@ def stationary(capture, read_recording):
             for axis, label in enumerate("XYZ"):
                 use = (table.gain == mode[0]) & (table.resolution == mode[1]) & (table.board == b) & (table.axis == label)
                 table.loc[use, "rms_sensor_mean_delta_from_gain7_res0_uT"] = np.sqrt(np.mean(difference[b, :, axis]**2))
-    return table
+    return table, pd.DataFrame(distributions)
 
 
 def envelope(hall, private):
@@ -117,7 +127,9 @@ def main():
     from gk_analysis.io.mlxbf002 import read_mlxbf002
 
     args.out.mkdir(parents=True, exist_ok=True)
-    stationary(args.capture, read_mlxbf002).to_csv(args.out / "stationary_gain_summary.csv", index=False, float_format="%.8g")
+    by_board, pooled = stationary(args.capture, read_mlxbf002)
+    by_board.to_csv(args.out / "stationary_gain_summary.csv", index=False, float_format="%.8g")
+    pooled.to_csv(args.out / "stationary_noise_percentiles.csv", index=False, float_format="%.8g")
     envelope(hall, args.private_root).to_csv(args.out / "dec1_modeled_range.csv", index=False, float_format="%.8g")
 
 

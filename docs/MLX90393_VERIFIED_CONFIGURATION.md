@@ -91,3 +91,27 @@ target/debug/examples/mlx_stationary.exe COM4 $captureFile 20 --verify
 For authorized stationary settings use `mlx_stationary COM4 OUTPUT.bin 20 --apply GAIN RESOLUTION` with streaming idle. Archive and analysis paths are passed explicitly. For the model replay use the Hall worktree at adopted commit `6c8aca9076fb0304293a63dd2d2c26e243086b8d`, then run `python scripts/analyze_mlx90393_configuration.py --hall-worktree <path> --private-root <path> --capture <path> --out <path>` in that analysis Python environment.
 
 The private capture folder holds the complete hardware receipts, stationary comparison by sensor board and axis, model range tables and rollback images. The existing desktop/LabNAS backup mechanism copied the encrypted set and restored all **49** files with verified SHA-256. Ciphertext SHA-256 `9bd953364a030351cc8e796161d7a20dd937ad324afaa04ba47bcca329978096`. Only code, lockfiles, tests and aggregate analysis are versioned.
+
+## Director acceptance and pooled stationary noise
+
+Gain 4 / RES 0 / HALLCONF 0xC is accepted as the provisional hardware default. The pooled statistics use the sample standard deviation of each chip's stationary time series after removing its own linear time trend. The median and 95th percentile are across all 48 chips for each axis, in µT. The percentile describes chip-to-chip variation in noise. The preceding summary averages the three board medians and therefore differs slightly from the pooled median.
+
+| Gain / RES | Median X / Y / Z | 95th percentile X / Y / Z |
+| --- | ---: | ---: |
+| 7 / 0 | 5.25 / 5.18 / 7.67 | 5.50 / 5.47 / 8.13 |
+| 4 / 0 | 5.88 / 5.87 / 8.92 | 6.36 / 6.28 / 9.56 |
+| 2 / 0 | 6.96 / 6.95 / 10.60 | 7.56 / 7.44 / 11.47 |
+| 0 / 0 | 9.45 / 9.51 / 14.86 | 10.87 / 10.81 / 17.69 |
+| 7 / 1 | 5.17 / 5.17 / 7.68 | 5.49 / 5.47 / 8.08 |
+
+Relative to gain 7 / RES 0, gain 4 / RES 0 increased median X/Y/Z noise by 11.8/13.4/16.3% and the 95th percentile by 15.7/14.8/17.6%. Relative to gain 0 / RES 0, gain 4 reduced the medians by 37.8/38.3/39.9% and the 95th percentiles by 41.4/41.9/46.0%. The analysis script writes the full-precision values to `stationary_noise_percentiles.csv`.
+
+## A1 comparison readiness
+
+The stationary gain-7 recording fingerprints controller slots 0/1/2 as historical boards B/A/C. After centering each axis across the chips, the matched L2 distances are 55.7/62.9/77.0 µT versus 1,610.8/1,759.4/1,887.8 µT for the closest alternatives. Correlations are 0.9994/0.9989/0.9990. This supports electronic identity and sensor ordering. It does not verify the current physical stations, PCB orientation, magnet carrier, polarity, installed Z datum, printer start pose or clearances.
+
+The archived CLEAN-V2 numeric Job 2 payload in the Hall research checkout, `a1_numeric_fixed_transform/generated/A1_V1_JOB2_MAGNET_SWEEP.gcode`, matches its archived SHA-256 `8dbd71e3bcc46e3b90b47514e2e6953475e857cb8b621ff939bdb55ba6df1886` and both matching archived bundle copies. A read-only verifier passed its numeric order, 176 poses, 20–40 mm gaps, first Z256 lift, and single background pause. The historical protocol starts logging at the far-field pause and logs continuously through resume, with the first 10 seconds used for background. This verifies the text payload and sequence. It does not verify a selected printer-side package or the physical safety of the first rise from the current toolhead pose.
+
+The original A/B/C capture matches the published source hash. All X/Y/Z samples lie within 0.002 count of the gain-7 / RES-0 / HALLCONF 0xC lattice. The gain-0 lattice matches only 0.39/0.37/20.00%, respectively. The November 30 repeat receipts likewise identify effective gain 7 despite the reported gain-0 cache setting. No compatible historical gain-0 sweep was established. The new gain-0 stationary recording supplies a noise comparison only. A single gain-4 printer run cannot produce a controlled gain-4 versus gain-0 sweep comparison. No job was started or sent to the printer. Field residuals, localization, linearity, wraparound and usable distance for a new sweep were therefore not measured.
+
+The exact verified desktop executable (SHA-256 `d3f367959393ff5c393fea26edd3f45fd1e77a7e78a9fb5f5c555998b9afbdc8`) and pooled table are preserved in the desktop and LabNAS supplement `backup-20261203-he-mlx-desktop-and-noise`. All three restored files matched their SHA-256 manifests. Ciphertext SHA-256 `a7820947c70d5cc177ceb729213684451b9e123cb54623bf30581f06a167d191`. The verified firmware and original rollback are still in the initial archive.
