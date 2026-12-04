@@ -1301,6 +1301,7 @@ impl CbctGeometry {
             raw_to_world:b.raw_to_lps,
             background_mt:[0.0;3],
             sensor_gains:None,
+            background_raw_mt:None,
         }).collect::<Vec<_>>();
         let mut magnets=Vec::with_capacity(3);
         for (name, size) in ["magnet_left", "magnet_right", "magnet_superior"].into_iter().zip(dimensions) {

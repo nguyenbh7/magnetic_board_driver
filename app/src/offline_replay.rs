@@ -114,6 +114,8 @@ impl OfflineRecording {
     pub fn total_frames(&self) -> usize { self.frames.len() }
     pub fn duration_s(&self) -> f64 { self.duration_us as f64 / 1_000_000.0 }
     pub fn reordered_timestamps(&self) -> u64 { self.reordered_timestamps }
+    /// Frames in original file order (read-only acceptance replay).
+    pub fn board_frames(&self) -> impl Iterator<Item = &BoardFrame> { self.frames.iter().map(|f| &f.raw) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

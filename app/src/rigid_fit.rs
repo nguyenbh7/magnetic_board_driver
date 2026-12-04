@@ -55,6 +55,10 @@ pub struct RigidBoard {
     /// Optional per-sensor scalar gains (observations are divided by them).
     #[serde(default)]
     pub sensor_gains: Option<Vec<f64>>,
+    /// Optional per-sensor raw-axis background (mT), subtracted before the
+    /// axis transform. Used by replay profiles with a measured background.
+    #[serde(default)]
+    pub background_raw_mt: Option<Vec<[f64; 3]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
@@ -286,6 +290,8 @@ pub struct RigidSummary {
     pub completed: u64,
     pub last_duration_ms: Option<f64>,
     pub rejected: u64,
+    /// Present only while the opt-in dynamic channel masking path is active.
+    pub dynamic: Option<DynamicSummary>,
 }
 
 #[derive(Default)]
@@ -320,6 +326,8 @@ pub struct RigidLiveFit {
     xyz: VecDeque<RigidXyzPoint>,
     rotation: VecDeque<DisplacementPoint>,
     status: String,
+    /// Opt-in research path; None keeps the default fault protection.
+    dynamic: Option<DynamicMasking>,
 }
 
 impl RigidLiveFit {
@@ -475,6 +483,7 @@ impl RigidLiveFit {
         self.completed = 0;
         self.rejected = 0;
         self.last_elapsed_ms = None;
+        if let Some(dynamic) = &mut self.dynamic { dynamic.new_baseline("new stream or acquisition"); }
     }
 
     /// Restart with an unchanged fixed-board CT calibration. Keep only a
@@ -610,7 +619,8 @@ impl RigidLiveFit {
             xyz_history: self.xyz.iter().cloned().collect(),
             rotation_history: self.rotation.iter().cloned().collect(),
             hdmm_history: self.hdmm_history.iter().cloned().collect(),
-            hdmm_current_mm: if self.input_unreliable.is_some() {
+            hdmm_current_mm: if self.input_unreliable.is_some()
+                || self.dynamic.as_ref().is_some_and(|d| d.pose_status != PoseStatus::Valid) {
                 None
             } else {
                 self.hdmm_history.back().map(|p|p.displacement_mm)
@@ -620,6 +630,7 @@ impl RigidLiveFit {
             completed: self.completed,
             last_duration_ms: self.last_elapsed_ms,
             rejected: self.rejected,
+            dynamic: self.dynamic.as_ref().map(DynamicMasking::summary),
         }
     }
 
@@ -1137,9 +1148,20 @@ fn solve_6(mut a: [[f64;6];6], mut b: [f64;6]) -> Option<[f64;6]> {
 }
 
 fn optimize_pose(profile: &RigidProfile, observations: &[Observation], initial: [f64;6]) -> Option<RigidFitResult> {
+    optimize_pose_with(profile, initial, observations.len(), |p| residual(profile, observations, p))
+        .map(|(result, _)| result)
+}
+
+/// Levenberg-Marquardt over any residual function. Returns the result and
+/// whether the iteration stopped on convergence rather than the cap.
+fn optimize_pose_with(
+    profile: &RigidProfile, initial: [f64;6], sensor_count: usize,
+    residual: impl Fn([f64;6]) -> Option<Vec<f64>>,
+) -> Option<(RigidFitResult, bool)> {
     let mut p = initial;
     for i in 0..6 { p[i] = p[i].clamp(profile.lower_bounds[i],profile.upper_bounds[i]); }
-    let mut r = residual(profile,observations,p)?;
+    let mut r = residual(p)?;
+    let mut converged = false;
     let mut cost: f64 = r.iter().map(|x| x*x).sum();
     let mut damping = 1e-3;
     for _ in 0..45 {
@@ -1151,7 +1173,7 @@ fn optimize_pose(profile: &RigidProfile, observations: &[Observation], initial: 
             if test[j] == p[j] {test[j] = (p[j]-h).max(profile.lower_bounds[j]);}
             let delta = test[j]-p[j];
             if delta.abs() < 1e-12 {return None;}
-            let rh = residual(profile,observations,test)?;
+            let rh = residual(test)?;
             columns.push(rh.iter().zip(&r).map(|(a,b)| (a-b)/delta).collect::<Vec<f64>>());
         }
         let mut hessian = [[0.0;6];6];
@@ -1174,7 +1196,7 @@ fn optimize_pose(profile: &RigidProfile, observations: &[Observation], initial: 
                 trial[i] = (p[i]+step[i]).clamp(profile.lower_bounds[i],profile.upper_bounds[i]);
             }
             step_small = (0..6).map(|i| (trial[i]-p[i]).abs()).fold(0.0_f64,f64::max) < 1e-7;
-            let candidate = residual(profile,observations,trial)?;
+            let candidate = residual(trial)?;
             let trial_cost = candidate.iter().map(|x| x*x).sum::<f64>();
             if trial_cost < cost {
                 let improvement = cost - trial_cost;
@@ -1186,11 +1208,590 @@ fn optimize_pose(profile: &RigidProfile, observations: &[Observation], initial: 
             }
             damping = (damping*6.0).min(1e9);
         }
-        if step_small || !accepted { break; }
+        if step_small || !accepted { converged = true; break; }
     }
-    let rmse = (cost / (3*observations.len()) as f64).sqrt();
+    let rmse = (cost / r.len() as f64).sqrt();
     if !rmse.is_finite() {return None;}
-    Some(RigidFitResult {pose:p,rmse_mt:rmse,sensor_count:observations.len()})
+    Some((RigidFitResult {pose:p,rmse_mt:rmse,sensor_count}, converged))
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic channel masking: per-axis fit and pose conditioning (research path).
+// See docs/DYNAMIC_CHANNEL_MASKING.md. The default path above is unchanged.
+// ---------------------------------------------------------------------------
+
+/// Fixed geometry length that converts rotation (rad) into millimetres
+/// before singular values are compared: about half the 167.8 mm left-right
+/// magnet spacing of the December 1 constellation.
+pub const ROTATION_SCALE_MM: f64 = 80.0;
+
+/// One sensor of the masked fit. Only `axes` that are true reach the solver.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AxisObservation {
+    pub board: usize,
+    pub sensor: usize,
+    pub sensor_mm: [f64; 3],
+    pub raw_to_world: [[f64; 3]; 3],
+    /// Inverse of `raw_to_world`: modeled world fields map to raw axes with it
+    /// (the profile check allows a 2% departure from orthonormality).
+    pub world_to_raw: [[f64; 3]; 3],
+    /// Background-subtracted, gain-corrected raw-axis field, minus the
+    /// board's world background expressed on the raw axes.
+    pub measured_raw_mt: [f64; 3],
+    /// The same measurement in world axes (used when all axes are kept, so
+    /// an unmasked sensor gives exactly the default path's residual rows).
+    pub measured_world_mt: [f64; 3],
+    pub axes: [bool; 3],
+}
+
+impl AxisObservation {
+    /// Builds a masked observation exactly as the default path converts raw
+    /// fields. `raw_background` is the per-sensor raw background, if any.
+    pub fn new(
+        board: &RigidBoard, sensor: usize, raw_mt: [f64; 3], raw_background: [f64; 3], axes: [bool; 3],
+    ) -> Self {
+        let gain = board.sensor_gains.as_ref().map(|g| g[sensor]).unwrap_or(1.0);
+        let net = sub(raw_mt, raw_background);
+        let converted = mat_vec(board.raw_to_world, net);
+        let world = [
+            converted[0] / gain - board.background_mt[0],
+            converted[1] / gain - board.background_mt[1],
+            converted[2] / gain - board.background_mt[2],
+        ];
+        let world_to_raw = invert_3(board.raw_to_world);
+        let raw = std::array::from_fn(|j| net[j] / gain - dot(world_to_raw[j], board.background_mt));
+        Self {
+            board: board.raw_board_id as usize, sensor, sensor_mm: board.sensors_mm[sensor],
+            raw_to_world: board.raw_to_world, world_to_raw, measured_raw_mt: raw, measured_world_mt: world, axes,
+        }
+    }
+    pub fn axis_count(&self) -> usize { self.axes.iter().filter(|a| **a).count() }
+}
+
+fn invert_3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c = |r: usize, k: usize| m[(r + 1) % 3][(k + 1) % 3] * m[(r + 2) % 3][(k + 2) % 3]
+        - m[(r + 1) % 3][(k + 2) % 3] * m[(r + 2) % 3][(k + 1) % 3];
+    let det = m[0][0] * c(0, 0) + m[0][1] * c(0, 1) + m[0][2] * c(0, 2);
+    std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
+}
+
+fn magnet_sources(profile: &RigidProfile, pose: [f64; 6]) -> Vec<Vec<([f64; 3], [f64; 3], f64)>> {
+    let rotation = rodrigues([pose[3], pose[4], pose[5]]);
+    profile.magnets.iter().map(|magnet| {
+        let center = add(add(profile.origin_mm, [pose[0], pose[1], pose[2]]),
+            mat_vec(rotation, sub(magnet.center_mm, profile.origin_mm)));
+        quadrature(magnet, center, mat_vec(rotation, magnet.axis))
+    }).collect()
+}
+
+/// Residual rows of retained axes only. A sensor with all three axes kept
+/// contributes world rows identical to `residual`; a partially kept sensor
+/// contributes raw-axis rows, so an excluded axis never enters the fit.
+fn residual_masked(profile: &RigidProfile, observations: &[AxisObservation], pose: [f64; 6]) -> Option<Vec<f64>> {
+    let sources = magnet_sources(profile, pose);
+    let mut out = Vec::with_capacity(3 * observations.len());
+    for o in observations {
+        let modeled = predict(o.sensor_mm, &sources);
+        if o.axes == [true; 3] {
+            for i in 0..3 { out.push(modeled[i] - o.measured_world_mt[i]); }
+        } else {
+            for j in 0..3 {
+                if !o.axes[j] { continue; }
+                out.push(dot(o.world_to_raw[j], modeled) - o.measured_raw_mt[j]);
+            }
+        }
+    }
+    if out.iter().any(|x| !x.is_finite()) { return None; }
+    Some(out)
+}
+
+/// Raw-axis rows of every retained axis, divided by the raw-axis noise.
+fn weighted_raw_rows(profile: &RigidProfile, observations: &[AxisObservation], pose: [f64; 6], noise_mt: [f64; 3]) -> Option<Vec<f64>> {
+    let sources = magnet_sources(profile, pose);
+    let mut out = Vec::new();
+    for o in observations {
+        let modeled = predict(o.sensor_mm, &sources);
+        for j in 0..3 {
+            if !o.axes[j] { continue; }
+            out.push(dot(o.world_to_raw[j], modeled) / noise_mt[j]);
+        }
+    }
+    out.iter().all(|x| x.is_finite()).then_some(out)
+}
+
+/// Frozen before HDMM or CT scoring; see docs/DYNAMIC_CHANNEL_MASKING.md.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ConditioningThresholds {
+    /// Numerical rank counts singular values above this fraction of the largest.
+    pub rank_relative_tolerance: f64,
+    /// Smallest noise-weighted singular value (per mm, rotation scaled).
+    pub min_singular_value: f64,
+    pub max_condition: f64,
+    /// A board is active when it keeps at least this many axes.
+    pub min_axes_per_active_board: usize,
+    pub min_active_boards: usize,
+    pub min_total_axes: usize,
+}
+
+impl Default for ConditioningThresholds {
+    fn default() -> Self {
+        Self {
+            rank_relative_tolerance: 1e-9,
+            min_singular_value: 20.0,
+            max_condition: 30.0,
+            min_axes_per_active_board: 12,
+            min_active_boards: 3,
+            min_total_axes: 48,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Conditioning {
+    /// Descending singular values of the noise-weighted Jacobian, with the
+    /// rotation columns scaled by ROTATION_SCALE_MM.
+    pub singular_values: [f64; 6],
+    pub condition: f64,
+    pub rank: usize,
+    pub axes_per_board: [usize; 3],
+    pub active_boards: usize,
+    pub total_axes: usize,
+}
+
+/// Noise-weighted six-DOF Jacobian at `pose` on the retained rows.
+pub fn pose_conditioning(
+    profile: &RigidProfile, observations: &[AxisObservation], pose: [f64; 6],
+    noise_mt: [f64; 3], thresholds: &ConditioningThresholds,
+) -> Option<Conditioning> {
+    let mut axes_per_board = [0usize; 3];
+    for o in observations { if o.board < 3 { axes_per_board[o.board] += o.axis_count(); } }
+    let total_axes = axes_per_board.iter().sum();
+    let active_boards = axes_per_board.iter().filter(|n| **n >= thresholds.min_axes_per_active_board).count();
+    let mut columns: Vec<Vec<f64>> = Vec::with_capacity(6);
+    for j in 0..6 {
+        let h = if j < 3 { 0.02 } else { 0.0002 };
+        let mut plus = pose; plus[j] += h;
+        let mut minus = pose; minus[j] -= h;
+        let a = weighted_raw_rows(profile, observations, plus, noise_mt)?;
+        let b = weighted_raw_rows(profile, observations, minus, noise_mt)?;
+        let scale = if j < 3 { 1.0 } else { 1.0 / ROTATION_SCALE_MM };
+        columns.push(a.iter().zip(&b).map(|(a, b)| (a - b) / (2.0 * h) * scale).collect());
+    }
+    let mut normal = [[0.0; 6]; 6];
+    for i in 0..6 { for k in 0..6 {
+        normal[i][k] = columns[i].iter().zip(&columns[k]).map(|(a, b)| a * b).sum();
+    }}
+    let mut eigen = symmetric_eigenvalues_6(normal);
+    eigen.sort_by(|a, b| b.total_cmp(a));
+    let singular_values = eigen.map(|v| v.max(0.0).sqrt());
+    let largest = singular_values[0];
+    let rank = singular_values.iter().filter(|s| **s > thresholds.rank_relative_tolerance * largest && **s > 0.0).count();
+    let smallest = singular_values[5];
+    let condition = if smallest > 0.0 { largest / smallest } else { f64::INFINITY };
+    Some(Conditioning { singular_values, condition, rank, axes_per_board, active_boards, total_axes })
+}
+
+/// Cyclic Jacobi eigenvalues of a symmetric 6x6 matrix.
+fn symmetric_eigenvalues_6(mut a: [[f64; 6]; 6]) -> [f64; 6] {
+    for _ in 0..100 {
+        let off: f64 = (0..6).flat_map(|i| (0..6).filter(move |&j| j != i).map(move |j| (i, j)))
+            .map(|(i, j)| a[i][j] * a[i][j]).sum();
+        let scale: f64 = (0..6).map(|i| a[i][i] * a[i][i]).sum::<f64>().max(1e-300);
+        if off <= 1e-30 * scale { break; }
+        for p in 0..6 { for q in (p + 1)..6 {
+            if a[p][q].abs() < 1e-300 { continue; }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let sign = if theta >= 0.0 { 1.0 } else { -1.0 };
+            let t = sign / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for k in 0..6 {
+                let akp = a[k][p]; let akq = a[k][q];
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..6 {
+                let apk = a[p][k]; let aqk = a[q][k];
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+        }}
+    }
+    std::array::from_fn(|i| a[i][i])
+}
+
+/// Every reason a candidate pose is not valid, or Ok.
+pub fn pose_gate(
+    conditioning: &Conditioning, thresholds: &ConditioningThresholds,
+    rmse_mt: f64, max_rmse_mt: f64, converged: bool,
+) -> Result<(), String> {
+    let mut why = Vec::new();
+    if conditioning.active_boards < thresholds.min_active_boards || conditioning.total_axes < thresholds.min_total_axes {
+        why.push(format!("spatial support {} active boards / {} axes", conditioning.active_boards, conditioning.total_axes));
+    }
+    if conditioning.rank < 6 { why.push(format!("numerical rank {}", conditioning.rank)); }
+    if !(conditioning.singular_values[5] >= thresholds.min_singular_value) {
+        why.push(format!("minimum singular value {:.3e}", conditioning.singular_values[5]));
+    }
+    if !(conditioning.condition <= thresholds.max_condition) {
+        why.push(format!("condition {:.1}", conditioning.condition));
+    }
+    if !(rmse_mt <= max_rmse_mt) { why.push(format!("rmse {rmse_mt:.4} mT")); }
+    if !converged { why.push("not converged".into()); }
+    if why.is_empty() { Ok(()) } else { Err(why.join("; ")) }
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskedFitOutcome {
+    pub result: Option<RigidFitResult>,
+    pub converged: bool,
+    pub conditioning: Option<Conditioning>,
+    /// Ok only when the pose may be reported as current.
+    pub status: Result<(), String>,
+}
+
+/// Fits retained axes only, then checks conditioning at the solution.
+pub fn fit_masked(
+    profile: &RigidProfile, observations: &[AxisObservation], seed: [f64; 6], cold_start: bool,
+    noise_mt: [f64; 3], thresholds: &ConditioningThresholds,
+) -> MaskedFitOutcome {
+    let rows: usize = observations.iter().map(AxisObservation::axis_count).sum();
+    if rows < 6 {
+        return MaskedFitOutcome { result: None, converged: false, conditioning: None,
+            status: Err(format!("only {rows} retained axes")) };
+    }
+    let run = |seed| optimize_pose_with(profile, seed, observations.len(),
+        |p| residual_masked(profile, observations, p));
+    let mut best = run(seed);
+    if cold_start && seed != profile.initial_pose {
+        if let Some(other) = run(profile.initial_pose) {
+            if best.as_ref().is_none_or(|b| other.0.rmse_mt < b.0.rmse_mt) { best = Some(other); }
+        }
+    }
+    let Some((result, converged)) = best else {
+        return MaskedFitOutcome { result: None, converged: false, conditioning: None,
+            status: Err("solver failed".into()) };
+    };
+    let conditioning = pose_conditioning(profile, observations, result.pose, noise_mt, thresholds);
+    let status = match &conditioning {
+        Some(c) => pose_gate(c, thresholds, result.rmse_mt, profile.max_rmse_mt, converged),
+        None => Err("nonfinite Jacobian".into()),
+    };
+    MaskedFitOutcome { result: Some(result), converged, conditioning, status }
+}
+
+/// Replay helper: the DEFAULT (unmasked) job for one synchronized raw frame,
+/// with observations built exactly as `receive_frame` builds them.
+pub(crate) fn default_replay_job(
+    profile: &RigidProfile, raw: &[[[f64; 3]; 16]; 3], seed: [f64; 6], cold_start: bool, time_us: u64,
+) -> RigidFitJob {
+    let mut observations = Vec::with_capacity(48);
+    for b in &profile.boards {
+        let id = b.raw_board_id as usize;
+        for i in 0..16 {
+            let gain = b.sensor_gains.as_ref().map(|g| g[i]).unwrap_or(1.0);
+            let background = b.background_raw_mt.as_ref().map(|s| s[i]).unwrap_or([0.0; 3]);
+            let converted = mat_vec(b.raw_to_world, sub(raw[id][i], background));
+            observations.push(Observation {
+                sensor_mm: b.sensors_mm[i],
+                measured_mt: [
+                    converted[0] / gain - b.background_mt[0],
+                    converted[1] / gain - b.background_mt[1],
+                    converted[2] / gain - b.background_mt[2],
+                ],
+            });
+        }
+    }
+    RigidFitJob { generation: 0, time_us, profile: profile.clone(), observations, seed, cold_start }
+}
+
+/// Replay helper: masked observations of one synchronized raw frame.
+pub(crate) fn replay_axis_observations(
+    profile: &RigidProfile, raw: &[[[f64; 3]; 16]; 3], valid: &[[[bool; 3]; 16]; 3],
+) -> Vec<AxisObservation> {
+    let mut out = Vec::with_capacity(48);
+    for b in &profile.boards {
+        let id = b.raw_board_id as usize;
+        for i in 0..16 {
+            let axes = valid[id][i];
+            if !axes.iter().any(|a| *a) { continue; }
+            let background = b.background_raw_mt.as_ref().map(|s| s[i]).unwrap_or([0.0; 3]);
+            out.push(AxisObservation::new(b, i, raw[id][i], background, axes));
+        }
+    }
+    out
+}
+
+/// Per raw axis Hall noise (mT, one standard deviation) used to weight the
+/// conditioning Jacobian. Median channel standard deviation of the
+/// December 1 post-session background recording; see
+/// docs/DYNAMIC_CHANNEL_MASKING.md.
+pub const DEC01_NOISE_MT: [f64; 3] = [0.0052, 0.0052, 0.0077];
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub enum PoseStatus {
+    /// No pose since the current baseline.
+    NoPose,
+    Valid,
+    /// The current pose failed a check; any displayed pose is stale.
+    Suppressed(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DynamicSummary {
+    pub provenance: Vec<String>,
+    pub active_axes: [usize; 3],
+    pub unknown_axes: usize,
+    pub counters: crate::channel_mask::MaskCounters,
+    pub pose_status: PoseStatus,
+    pub conditioning: Option<Conditioning>,
+    /// True when a displayed pose exists but is not the current valid pose.
+    pub stale: bool,
+    pub last_good_time_us: Option<u64>,
+    pub suppressed: u64,
+}
+
+pub struct DynamicMasking {
+    pub mask: crate::channel_mask::ChannelMask,
+    pub noise_mt: [f64; 3],
+    pub conditioning: ConditioningThresholds,
+    last_conditioning: Option<Conditioning>,
+    pose_status: PoseStatus,
+    last_good_time_us: Option<u64>,
+    has_displayed_pose: bool,
+    suppressed: u64,
+    log: Vec<String>,
+}
+
+impl DynamicMasking {
+    pub fn new(ranges: [Option<crate::channel_mask::BoardRange>; 3]) -> Self {
+        let mask = crate::channel_mask::ChannelMask::new(
+            crate::channel_mask::MaskThresholds::default(), ranges).with_event_limit(4096);
+        let mut this = Self {
+            mask, noise_mt: DEC01_NOISE_MT, conditioning: ConditioningThresholds::default(),
+            last_conditioning: None, pose_status: PoseStatus::NoPose, last_good_time_us: None,
+            has_displayed_pose: false, suppressed: 0, log: Vec::new(),
+        };
+        this.log_configuration("enabled");
+        this
+    }
+
+    fn log_configuration(&mut self, event: &str) {
+        let ranges: Vec<_> = (0..3).map(|b| self.mask.range(b).cloned()).collect();
+        self.log.push(serde_json::json!({
+            "event": event, "mask_thresholds": self.mask.thresholds,
+            "board_ranges": ranges, "noise_mt": self.noise_mt,
+            "conditioning_thresholds": self.conditioning,
+            "rotation_scale_mm": ROTATION_SCALE_MM,
+        }).to_string());
+    }
+
+    fn new_baseline(&mut self, why: &str) {
+        self.mask.requalify_all(0, why);
+        self.pose_status = PoseStatus::NoPose;
+        self.last_conditioning = None;
+        self.has_displayed_pose = false;
+        self.log_configuration(why);
+    }
+
+    fn drain_mask_events(&mut self) {
+        for e in self.mask.take_events() {
+            self.log.push(serde_json::json!({"event": "mask", "detail": e}).to_string());
+        }
+    }
+
+    fn summary(&self) -> DynamicSummary {
+        DynamicSummary {
+            provenance: (0..3).map(|b| match self.mask.range(b) {
+                Some(r) => format!("board {b}: {:?}", r.provenance),
+                None => format!("board {b}: no verified range, all axes excluded"),
+            }).collect(),
+            active_axes: self.mask.active_axes(),
+            unknown_axes: self.mask.unknown_axes(),
+            counters: self.mask.counters.clone(),
+            pose_status: self.pose_status.clone(),
+            conditioning: self.last_conditioning.clone(),
+            stale: self.has_displayed_pose && self.pose_status != PoseStatus::Valid,
+            last_good_time_us: self.last_good_time_us,
+            suppressed: self.suppressed,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskedFitJob {
+    pub generation: u64,
+    pub time_us: u64,
+    profile: RigidProfile,
+    observations: Vec<AxisObservation>,
+    seed: [f64; 6],
+    cold_start: bool,
+    noise_mt: [f64; 3],
+    thresholds: ConditioningThresholds,
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskedFitCompletion {
+    pub generation: u64,
+    pub time_us: u64,
+    pub outcome: MaskedFitOutcome,
+    pub elapsed_ms: f64,
+}
+
+impl MaskedFitJob {
+    pub fn run(self) -> MaskedFitCompletion {
+        let start = Instant::now();
+        let outcome = fit_masked(&self.profile, &self.observations, self.seed, self.cold_start,
+            self.noise_mt, &self.thresholds);
+        MaskedFitCompletion { generation: self.generation, time_us: self.time_us, outcome,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0 }
+    }
+}
+
+impl RigidLiveFit {
+    pub fn dynamic_enabled(&self) -> bool { self.dynamic.is_some() }
+
+    /// Opt in. Every board needs a verified (or, in replay, an explicitly
+    /// recorded inferred) range; boards without one contribute no axes.
+    pub fn enable_dynamic_masking(&mut self, ranges: [Option<crate::channel_mask::BoardRange>; 3]) {
+        self.dynamic = Some(DynamicMasking::new(ranges));
+        self.reset_stream();
+    }
+
+    pub fn disable_dynamic_masking(&mut self) {
+        if self.dynamic.take().is_some() { self.reset_stream(); }
+    }
+
+    /// Explicit operator requalification: a new startup baseline for every
+    /// channel. Acknowledging a tracking alert never calls this.
+    pub fn requalify_channels(&mut self) {
+        if let Some(d) = &mut self.dynamic { d.new_baseline("operator requalification"); }
+    }
+
+    /// Sensor configuration changed: all branch history becomes unknown.
+    pub fn dynamic_config_changed(&mut self, ranges: [Option<crate::channel_mask::BoardRange>; 3], time_us: u64) {
+        if let Some(d) = &mut self.dynamic {
+            d.mask.config_changed(ranges, time_us);
+            d.pose_status = PoseStatus::Suppressed("sensor configuration changed; requalify channels".into());
+            d.drain_mask_events();
+            d.log_configuration("config_changed");
+        }
+    }
+
+    /// JSON lines for `<recording>.mask.jsonl`.
+    pub fn take_dynamic_log(&mut self) -> Vec<String> {
+        self.dynamic.as_mut().map(|d| std::mem::take(&mut d.log)).unwrap_or_default()
+    }
+
+    /// Dynamic counterpart of `receive_frame`. Classifies every raw sample,
+    /// buffers excluded axes as NaN (so interpolation can never mix a valid
+    /// and an excluded reading) and builds a masked job.
+    pub fn receive_frame_dynamic(&mut self, frame: &BoardFrame, fit_active: bool) -> Option<MaskedFitJob> {
+        if !self.enabled || self.input_unreliable.is_some() { return None; }
+        let profile = self.profile.as_ref()?;
+        let dynamic = self.dynamic.as_mut()?;
+        let b_id = frame.board_id as usize;
+        if b_id >= 3 || !profile.boards.iter().any(|b| b.raw_board_id == frame.board_id)
+            || self.presence.board_mask & (1u8 << b_id) == 0
+        { return None; }
+        if !dynamic.mask.begin_frame(b_id, frame.frame_id, frame.base_time_us) {
+            dynamic.drain_mask_events();
+            return None;
+        }
+        let expected = self.presence.sensor_masks[b_id];
+        let mut fields_mt = [None; 16];
+        let mut min_t = u64::MAX;
+        let mut max_t = 0_u64;
+        for (i, f) in frame.samples.iter().enumerate() {
+            let present = (frame.sensor_mask & expected) & (1u16 << i) != 0;
+            let time = frame.base_time_us + u64::from(f.time_offset_us);
+            let raw = [f.bx_ut, f.by_ut, f.bz_ut].map(|v| v as f64 / 1000.0);
+            let mut kept = [f64::NAN; 3];
+            for a in 0..3 {
+                let value = present.then_some(raw[a]);
+                if dynamic.mask.observe(b_id, i, a, time, value) { kept[a] = raw[a]; }
+            }
+            if !present { continue; }
+            min_t = min_t.min(time);
+            max_t = max_t.max(time);
+            if kept.iter().any(|v| v.is_finite()) { fields_mt[i] = Some(kept); }
+        }
+        dynamic.drain_mask_events();
+        if min_t == u64::MAX { return None; }
+        let t = min_t + (max_t - min_t) / 2;
+        let queue = &mut self.frames[b_id];
+        if queue.back().is_some_and(|f| f.time_us >= t) { return None; }
+        queue.push_back(BoardSnapshot { time_us: t, fields_mt });
+        while queue.len() > FRAME_BUFFER_LEN { queue.pop_front(); }
+        if !fit_active || self.busy { return None; }
+        for b in &profile.boards {
+            if self.frames[b.raw_board_id as usize].len() < 2 { return None; }
+        }
+        let common_t = profile.boards.iter()
+            .filter_map(|b| self.frames[b.raw_board_id as usize].back().map(|f| f.time_us))
+            .min()?;
+        if self.last_dispatched_us.is_some_and(|last| common_t <= last) { return None; }
+        let mut observations = Vec::with_capacity(48);
+        for b in &profile.boards {
+            let id = b.raw_board_id as usize;
+            // A board without bracketing frames contributes no axes.
+            let Some(samples) = interpolate(&self.frames[id], common_t) else { continue };
+            for (i, raw) in samples.iter().enumerate() {
+                let Some(raw) = raw else { continue };
+                let axes = raw.map(f64::is_finite);
+                if !axes.iter().any(|a| *a) { continue; }
+                let background = self.background_raw[id].as_ref().map(|s| s[i])
+                    .or_else(|| b.background_raw_mt.as_ref().map(|s| s[i]))
+                    .unwrap_or([0.0; 3]);
+                observations.push(AxisObservation::new(b, i, *raw, background, axes));
+            }
+        }
+        if observations.is_empty() { return None; }
+        self.busy = true;
+        self.last_dispatched_us = Some(common_t);
+        Some(MaskedFitJob {
+            generation: self.generation, time_us: common_t, profile: profile.clone(), observations,
+            seed: self.result.as_ref().map(|r| r.pose).or(self.reacquisition_seed).unwrap_or(profile.initial_pose),
+            cold_start: self.result.is_none(),
+            noise_mt: dynamic.noise_mt, thresholds: dynamic.conditioning.clone(),
+        })
+    }
+
+    /// Accepts a pose only when the masked fit passed every check. Otherwise
+    /// the current pose is suppressed and any displayed pose becomes stale.
+    pub fn apply_masked_completion(&mut self, completion: MaskedFitCompletion) {
+        if self.input_unreliable.is_some() || completion.generation != self.generation { return; }
+        let Some(dynamic) = self.dynamic.as_mut() else { return; };
+        let MaskedFitCompletion { generation, time_us, outcome, elapsed_ms } = completion;
+        dynamic.last_conditioning = outcome.conditioning.clone();
+        dynamic.log.push(serde_json::json!({
+            "event": "fit", "time_us": time_us,
+            "status": match &outcome.status { Ok(()) => "valid".to_string(), Err(e) => format!("suppressed: {e}") },
+            "active_axes": dynamic.mask.active_axes(),
+            "conditioning": outcome.conditioning, "converged": outcome.converged,
+            "rmse_mt": outcome.result.as_ref().map(|r| r.rmse_mt),
+            "pose": outcome.result.as_ref().map(|r| r.pose),
+        }).to_string());
+        match (outcome.status, outcome.result) {
+            (Ok(()), Some(result)) => {
+                dynamic.pose_status = PoseStatus::Valid;
+                dynamic.last_good_time_us = Some(time_us);
+                dynamic.has_displayed_pose = true;
+                self.apply_completion(RigidFitCompletion { generation, time_us, result: Some(result), elapsed_ms });
+            }
+            (status, _) => {
+                let why = status.err().unwrap_or_else(|| "no result".into());
+                dynamic.pose_status = PoseStatus::Suppressed(why.clone());
+                dynamic.suppressed += 1;
+                self.busy = false;
+                self.completed = self.completed.saturating_add(1);
+                self.rejected += 1;
+                self.last_elapsed_ms = Some(elapsed_ms);
+                self.break_before_next_pose = true;
+                self.status = format!("NO VALID CURRENT POSE (dynamic masking): {why}. Any displayed pose is STALE.");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3773,3 +4374,188 @@ mod tests {
 #[cfg(test)]
 #[path = "gk1112_frozen_audit.rs"]
 mod gk1112_frozen_audit;
+
+
+#[cfg(test)]
+mod dynamic_masking_tests {
+    use super::*;
+    use crate::channel_mask::BoardRange;
+
+    fn synthetic_profile() -> RigidProfile {
+        let mut p = RigidProfile::a1_reference().unwrap();
+        p.name = "synthetic dynamic-masking fixture".into();
+        p
+    }
+
+    const TRUTH: [f64; 6] = [1.5, -1.3, 32.0, 0.03, -0.025, 0.04];
+
+    /// Raw-axis fields (mT) of the profile at `pose`.
+    fn raw_fields(p: &RigidProfile, pose: [f64; 6]) -> [[[f64; 3]; 16]; 3] {
+        let world = forward_board_fields_mt(p, pose);
+        let mut raw = [[[0.0; 3]; 16]; 3];
+        for b in &p.boards {
+            let id = b.raw_board_id as usize;
+            for s in 0..16 {
+                // Invert the observation model: world = R raw / gain - background_mt.
+                let gain = b.sensor_gains.as_ref().map(|g| g[s]).unwrap_or(1.0);
+                raw[id][s] = mat_vec(invert_3(b.raw_to_world), scale(add(world[id][s], b.background_mt), gain));
+            }
+        }
+        raw
+    }
+
+    fn all_valid() -> [[[bool; 3]; 16]; 3] { [[[true; 3]; 16]; 3] }
+
+    #[test]
+    fn masked_fit_with_every_axis_is_identical_to_the_default_path() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        let seed = [0.0, 0.0, 30.0, 0.0, 0.0, 0.0];
+        let default = default_replay_job(&p, &raw, seed, false, 0).run().result.unwrap();
+        let obs = replay_axis_observations(&p, &raw, &all_valid());
+        let masked = fit_masked(&p, &obs, seed, false, DEC01_NOISE_MT, &ConditioningThresholds::default());
+        assert_eq!(masked.result.unwrap().pose, default.pose, "identical rows must give an identical pose");
+    }
+
+    #[test]
+    fn an_excluded_wrapped_axis_never_reaches_the_solver() {
+        let p = synthetic_profile();
+        let mut raw = raw_fields(&p, TRUTH);
+        let period = 2.0 * 4.9152;
+        raw[1][3][0] -= period;   // a wrapped reading on board 1 sensor 3 X
+        let seed = [0.0, 0.0, 30.0, 0.0, 0.0, 0.0];
+        let mut valid = all_valid();
+        valid[1][3][0] = false;
+        let obs = replay_axis_observations(&p, &raw, &valid);
+        assert!(obs.iter().any(|o| o.board == 1 && o.sensor == 3 && o.axes == [false, true, true]));
+        let fit = fit_masked(&p, &obs, seed, false, DEC01_NOISE_MT, &ConditioningThresholds::default());
+        let r = fit.result.unwrap();
+        for i in 0..3 { assert!((r.pose[i] - TRUTH[i]).abs() < 0.05); }
+        assert!(r.rmse_mt < 1e-3, "masked rows fit the model, rmse {}", r.rmse_mt);
+        // The same reading passed to the default path corrupts the fit.
+        let unmasked = default_replay_job(&p, &raw, seed, false, 0).run().result.unwrap();
+        assert!(unmasked.rmse_mt > 0.3);
+    }
+
+    #[test]
+    fn weak_geometry_never_yields_a_valid_pose() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        let th = ConditioningThresholds::default();
+        for keep_board in 0..3 {
+            let valid: [[[bool; 3]; 16]; 3] = std::array::from_fn(|b| [[b == keep_board; 3]; 16]);
+            let obs = replay_axis_observations(&p, &raw, &valid);
+            let fit = fit_masked(&p, &obs, TRUTH, false, DEC01_NOISE_MT, &th);
+            let why = fit.status.expect_err("one board alone is rank deficient for six DOF");
+            assert!(why.contains("spatial support"), "{why}");
+        }
+        // Two sensors per board: too few axes per board.
+        let valid: [[[bool; 3]; 16]; 3] = std::array::from_fn(|_| std::array::from_fn(|s| [s == 5 || s == 10; 3]));
+        let obs = replay_axis_observations(&p, &raw, &valid);
+        assert!(fit_masked(&p, &obs, TRUTH, false, DEC01_NOISE_MT, &th).status.is_err());
+        // Intact geometry passes.
+        let obs = replay_axis_observations(&p, &raw, &all_valid());
+        let fit = fit_masked(&p, &obs, TRUTH, false, DEC01_NOISE_MT, &th);
+        assert!(fit.status.is_ok(), "{:?} {:?}", fit.status, fit.conditioning);
+        let c = fit.conditioning.unwrap();
+        assert_eq!(c.rank, 6);
+    }
+
+    #[test]
+    fn rank_deficient_jacobian_is_reported() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        // A single sensor: three rows cannot determine six parameters.
+        let valid: [[[bool; 3]; 16]; 3] = std::array::from_fn(|b| std::array::from_fn(|s| [b == 0 && s == 0; 3]));
+        let obs = replay_axis_observations(&p, &raw, &valid);
+        let c = pose_conditioning(&p, &obs, TRUTH, DEC01_NOISE_MT, &ConditioningThresholds::default()).unwrap();
+        assert!(c.rank < 6, "{c:?}");
+        assert!(pose_gate(&c, &ConditioningThresholds::default(), 0.0, 1.0, true).is_err());
+    }
+
+    fn frame(board: u16, id: u32, time_us: u64, raw: &[[f64; 3]; 16]) -> BoardFrame {
+        let mut f = BoardFrame::default();
+        f.board_id = board;
+        f.frame_id = id;
+        f.sensor_mask = 0xffff;
+        f.base_time_us = time_us;
+        for (s, sample) in f.samples.iter_mut().enumerate() {
+            sample.bx_ut = (raw[s][0] * 1000.0) as f32;
+            sample.by_ut = (raw[s][1] * 1000.0) as f32;
+            sample.bz_ut = (raw[s][2] * 1000.0) as f32;
+        }
+        f
+    }
+
+    #[test]
+    fn live_dynamic_path_excludes_wraps_marks_stale_and_needs_explicit_requalification() {
+        let p = synthetic_profile();
+        let mut raw = raw_fields(&p, TRUTH);
+        let wide = BoardRange::verified(0, 0, 0xC).unwrap();
+        let mut live = RigidLiveFit::default();
+        live.set_profile(p.clone());
+        live.set_presence(BoardPresence { board_mask: 0b111, sensor_masks: [0xffff; 3] });
+        live.enable_dynamic_masking([Some(wide.clone()), Some(wide.clone()), Some(wide.clone())]);
+        let mut time = 1_000_000u64;
+        let mut id = 0u32;
+        let mut feed = |live: &mut RigidLiveFit, raw: &[[[f64; 3]; 16]; 3]| -> Option<MaskedFitJob> {
+            id += 1; time += 29_000;
+            let mut job = None;
+            for b in 0..3u16 { job = live.receive_frame_dynamic(&frame(b, id, time + b as u64, &raw[b as usize]), true).or(job); }
+            job
+        };
+        // No job during the 50-frame startup baseline.
+        for _ in 0..50 { if let Some(job) = feed(&mut live, &raw) { live.apply_masked_completion(job.run()); } }
+        assert_ne!(live.summary().dynamic.unwrap().pose_status, PoseStatus::Valid);
+        let mut valid_seen = false;
+        for _ in 0..5 { if let Some(job) = feed(&mut live, &raw) { live.apply_masked_completion(job.run()); } }
+        if live.summary().dynamic.unwrap().pose_status == PoseStatus::Valid { valid_seen = true; }
+        assert!(valid_seen, "{:?}", live.summary().status);
+        // A period-sized transition on board 2 sensor 7 Z: the axis must leave the fit.
+        let period = wide.axes[2].period_mt();
+        let z = raw[2][7][2];
+        raw[2][7][2] = if z >= 0.0 { z - period } else { z + period };
+        let mut checked = false;
+        for round in 0..6 {
+            if let Some(job) = feed(&mut live, &raw) {
+                if round == 0 { live.apply_masked_completion(job.run()); continue; }   // may fit pre-step data
+                // the first job after the step may bracket the step; afterwards the axis is NaN-free and excluded
+                let excluded = job.observations.iter().any(|o| o.board == 2 && o.sensor == 7 && !o.axes[2])
+                    || !job.observations.iter().any(|o| o.board == 2 && o.sensor == 7);
+                assert!(excluded, "wrapped axis must be excluded");
+                checked = true;
+                live.apply_masked_completion(job.run());
+            }
+        }
+        assert!(checked);
+        assert!(live.summary().dynamic.unwrap().counters.wraps_away >= 1);
+        // A failed check suppresses the current pose and labels the displayed one stale.
+        let fake = MaskedFitCompletion { generation: live.generation, time_us: time + 1, elapsed_ms: 1.0,
+            outcome: MaskedFitOutcome { result: None, converged: false, conditioning: None, status: Err("condition 99.0".into()) } };
+        live.busy = true;
+        live.apply_masked_completion(fake);
+        let s = live.summary();
+        let d = s.dynamic.clone().unwrap();
+        assert!(d.stale && matches!(d.pose_status, PoseStatus::Suppressed(_)));
+        assert!(s.hdmm_current_mm.is_none());
+        assert!(s.status.contains("STALE"));
+        // Acknowledging an alert does not requalify the wrapped channel.
+        assert!(!live.acknowledge_input_fault());
+        assert_eq!(live.dynamic.as_ref().unwrap().mask.exclusion(2, 7, 2), Some(crate::channel_mask::Exclusion::WrappedBranch));
+        // Explicit requalification starts a new baseline for every channel.
+        live.requalify_channels();
+        assert_eq!(live.dynamic.as_ref().unwrap().mask.exclusion(2, 7, 2), Some(crate::channel_mask::Exclusion::Startup));
+        assert!(!live.take_dynamic_log().is_empty());
+    }
+
+    #[test]
+    fn disabling_dynamic_masking_restores_the_default_path() {
+        let mut live = RigidLiveFit::default();
+        live.set_profile(synthetic_profile());
+        live.enable_dynamic_masking([Some(BoardRange::inferred_dec01()), None, None]);
+        assert!(live.dynamic_enabled());
+        live.disable_dynamic_masking();
+        assert!(!live.dynamic_enabled());
+        assert!(live.summary().dynamic.is_none());
+    }
+}

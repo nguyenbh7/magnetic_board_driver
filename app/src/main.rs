@@ -19,6 +19,8 @@ mod sensor_trace_plot;
 mod offline_replay;
 mod raw_logger;
 mod sha256;
+mod channel_mask;
+mod mask_replay;
 mod logger_benchmark;
 use raw_logger::{LogIngress, RawLogger, create_new_log, reopen_log_for_append};
 use offline_replay::{OfflineRecording, OfflineReplay, ReplaySpeed};
@@ -105,6 +107,9 @@ enum Message {
     ReplayTick,
     FitCompleted(FitCompletion),
     RigidFitCompleted(RigidFitCompletion),
+    MaskedFitCompleted(rigid_fit::MaskedFitCompletion),
+    ToggleDynamicMasking(bool),
+    RequalifyChannels,
     SelectMagnetLocations(MagnetLocationPreset),
     LoadRigidProfile,
     RigidProfilePicked(Option<PathBuf>),
@@ -411,6 +416,9 @@ impl GkCalibration {
 struct Context {
     sensor_watcher: Option<SensorWatcher>,
     file_writer: Option<RawLogger>,
+    /// Raw-step alert latched while dynamic masking replaces pose suspension.
+    raw_step_alert: Option<String>,
+    dynamic_masking_notice: String,
     log_ingress: LogIngress,
     sensors: combo_box::State<SerialPortInfo>,
     ping_args: PingArgs,
@@ -510,7 +518,7 @@ impl Context {
         self.live_fits.set_gk_background(background);
         self.rigid_fit.set_experimental_gk_profile(profile, background);
         self.live_fits.set_fit_enabled(self.tracking_mode == TrackingMode::Independent
-            && self.rigid_fit.input_unreliable().is_none());
+            && self.rigid_fit.input_unreliable().is_none() && self.raw_step_alert.is_none());
     }
 
     /// A candidate/approval from an earlier CT must not be reused after a new
@@ -623,10 +631,16 @@ fn invalidate_mlx_calibration(context: &mut Context) {
     context.rigid_fit.clear_background_for_new_port();
     context.rigid_fit.invalidate_for_gk_calibration();
     context.rigid_fit.reset_input_guard_for_new_acquisition();
+    context.raw_step_alert = None;
     context.live_fits = BoardLiveFits::default();
     context.sensor_traces.reset_histories();
     context.gk_calibration = GkCalibration::default();
     context.gk_calibration.status = "MLX configuration changed or is unknown. Retake background and stationary calibration.".into();
+    if let Some(ranges) = dynamic_mask_ranges(context) {
+        context.rigid_fit.dynamic_config_changed(ranges, context.latest_tracking_frame_us.unwrap_or(0));
+    } else {
+        context.rigid_fit.dynamic_config_changed([None, None, None], context.latest_tracking_frame_us.unwrap_or(0));
+    }
 }
 
 fn mlx_sidecar_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -733,6 +747,23 @@ fn raw_input_fault_status(reason: &str) -> String {
     )
 }
 
+fn dynamic_masking_status_text(rigid: &RigidSummary, notice: &str) -> String {
+    let Some(d) = &rigid.dynamic else {
+        return format!("Default protection: any >8 mT raw step suspends the rigid pose until acknowledged. {notice}");
+    };
+    let status = match &d.pose_status {
+        rigid_fit::PoseStatus::NoPose => "no pose since baseline".to_string(),
+        rigid_fit::PoseStatus::Valid => "current pose VALID".to_string(),
+        rigid_fit::PoseStatus::Suppressed(why) => format!("NO VALID CURRENT POSE: {why}"),
+    };
+    let cond = d.conditioning.as_ref().map(|c| format!(
+        " · rank {} · σmin {:.0} · cond {:.1} · active boards {}",
+        c.rank, c.singular_values[5], c.condition, c.active_boards)).unwrap_or_default();
+    format!(
+        "Active axes per board {:?} of 48 · unknown-branch axes {} · exclusions {} / recoveries {} / wraps {}+{} · {status}{cond} · suppressed {} · {} · {notice}",
+        d.active_axes, d.unknown_axes, d.counters.exclusions, d.counters.recoveries,
+        d.counters.wraps_away, d.counters.wraps_return, d.suppressed, d.provenance.join("; "))
+}
 fn tracking_fault_reset_button() -> iced::widget::Button<'static, Message> {
     button("Reset Tracking Fault").on_press(Message::ResetTrackingFault)
 }
@@ -1336,6 +1367,39 @@ async fn run_rigid_fit_job(job: RigidFitJob) -> RigidFitCompletion {
     async_std::task::spawn_blocking(move || job.run()).await
 }
 
+async fn run_masked_fit_job(job: rigid_fit::MaskedFitJob) -> rigid_fit::MaskedFitCompletion {
+    async_std::task::spawn_blocking(move || job.run()).await
+}
+
+/// Ranges for dynamic masking: verified firmware settings, or for a loaded
+/// historical recording the explicit, recorded December 1 inferred profile.
+fn dynamic_mask_ranges(context: &Context) -> Option<[Option<channel_mask::BoardRange>; 3]> {
+    if let Some(status) = context.mlx_status.as_ref().filter(|s| s.ok) {
+        let range = channel_mask::BoardRange::verified(status.gain, status.resolution, status.hall_conf)?;
+        return Some([Some(range.clone()), Some(range.clone()), Some(range)]);
+    }
+    if context.offline_replay.is_some() {
+        let range = channel_mask::BoardRange::inferred_dec01();
+        return Some([Some(range.clone()), Some(range.clone()), Some(range)]);
+    }
+    None
+}
+
+/// Appends mask, conditioning and pose-status lines next to an open recording.
+fn write_dynamic_mask_log(context: &mut Context) {
+    let lines = context.rigid_fit.take_dynamic_log();
+    if lines.is_empty() || context.file_writer.is_none() { return; }
+    let Some(path) = context.log_file_path.as_ref() else { return; };
+    let mut target = path.as_os_str().to_os_string();
+    target.push(".mask.jsonl");
+    use std::io::Write;
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&target)
+        .and_then(|mut file| { for line in &lines { writeln!(file, "{line}")?; } Ok(()) });
+    if let Err(err) = written {
+        context.dynamic_masking_notice = format!("Mask diagnostics not saved: {err}");
+    }
+}
+
 /// One shared path for frames from hardware and read-only offline replay.
 /// Replay never drives the logging writer or pretends to be a live stream.
 fn ingest_board_frame(
@@ -1361,7 +1425,25 @@ fn ingest_board_frame(
     // channel anywhere on any available receiver invalidates the current
     // synchronized input set. The raw trace and optional original-source
     // logging continue for forensic review. No unwrapping is attempted.
-    if context.rigid_fit.input_unreliable().is_none() {
+    let dynamic = context.rigid_fit.dynamic_enabled();
+    if dynamic && context.raw_step_alert.is_none() {
+        // Research path: the >8 mT detector still latches the alert and
+        // suspends independent fits and calibration capture. The rigid pose
+        // is instead gated per axis by the channel mask and conditioning.
+        if let Some(step) = context.sensor_traces.latched_raw_step() {
+            let reason = critical_rigid_input_reason(step);
+            context.raw_step_alert = Some(reason.clone());
+            context.live_fits.suspend_for_input_fault();
+            context.record_tracking_fault_event(
+                "latched (dynamic masking: affected axes excluded, rigid pose gated)",
+                Some(step.time_us), reason.clone());
+            if context.gk_calibration.capturing.take().is_some() {
+                context.gk_calibration.status = format!(
+                    "CALIBRATION CAPTURE ABORTED: unreliable Hall input ({reason})");
+            }
+        }
+    }
+    if !dynamic && context.rigid_fit.input_unreliable().is_none() {
         if let Some(step) = context.sensor_traces.latched_raw_step() {
             let reason = critical_rigid_input_reason(step);
             context.rigid_fit.block_unreliable_input(reason.clone());
@@ -1380,12 +1462,19 @@ fn ingest_board_frame(
     // Keep experimental calibration commands exclusively on live hardware.
     if !from_replay { context.gk_calibration.accept_frame(&frame); }
     let mut tasks = Vec::new();
-    if let Some(job) = context.rigid_fit.receive_frame(
+    if dynamic {
+        if let Some(job) = context.rigid_fit.receive_frame_dynamic(
+            &frame, context.tracking_mode == TrackingMode::Rigid6Dof,
+        ) {
+            tasks.push(Task::perform(run_masked_fit_job(job), Message::MaskedFitCompleted));
+        }
+        write_dynamic_mask_log(context);
+    } else if let Some(job) = context.rigid_fit.receive_frame(
         &frame, context.tracking_mode == TrackingMode::Rigid6Dof,
     ) {
         tasks.push(Task::perform(run_rigid_fit_job(job), Message::RigidFitCompleted));
     }
-    if context.rigid_fit.input_unreliable().is_none() {
+    if context.rigid_fit.input_unreliable().is_none() && context.raw_step_alert.is_none() {
         if let Some(job) = fit_job {
             tasks.push(Task::perform(run_fit_job(job), Message::FitCompleted));
         }
@@ -1446,6 +1535,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                     // replay opens; raw field traces work without a profile.
                     context.rigid_fit.invalidate_for_gk_calibration();
                     context.rigid_fit.reset_input_guard_for_new_acquisition();
+                    context.raw_step_alert = None;
                     context.rigid_fit.set_presence(presence);
                     context.gk_calibration = GkCalibration::default();
                     context.magnet_setup.recalibration_required = false;
@@ -1488,6 +1578,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 context.live_fits.set_fit_enabled(context.tracking_mode == TrackingMode::Independent
                     && !context.magnet_setup.recalibration_required);
                 context.rigid_fit.reset_input_guard_for_new_acquisition();
+                context.raw_step_alert = None;
                 context.received_stream_frames = 0;
                 context.replay_notice = "Replay reset to first frame. Press Play; no original file was changed.".into();
             }
@@ -1539,6 +1630,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             context.rigid_fit.clear_background_for_new_port();
             context.rigid_fit.invalidate_for_gk_calibration();
             context.rigid_fit.reset_input_guard_for_new_acquisition();
+            context.raw_step_alert = None;
             context.gk_calibration = GkCalibration::default();
             context.sensor_traces = SensorTraceState::default();
             context.mlx_status = None;
@@ -2723,7 +2815,8 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             context.live_fits.set_fit_enabled(
                 mode == TrackingMode::Independent &&
                 !context.magnet_setup.recalibration_required &&
-                context.rigid_fit.input_unreliable().is_none()
+                context.rigid_fit.input_unreliable().is_none() &&
+                context.raw_step_alert.is_none()
             );
             Task::none()
         }
@@ -2733,6 +2826,54 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             context.rigid_fit.apply_completion(completion);
+            Task::none()
+        }
+        Message::MaskedFitCompleted(completion) => {
+            context.rigid_fit.apply_masked_completion(completion);
+            write_dynamic_mask_log(context);
+            Task::none()
+        }
+        Message::ToggleDynamicMasking(on) => {
+            if !on {
+                context.rigid_fit.disable_dynamic_masking();
+                context.dynamic_masking_notice = "Dynamic channel masking off: default raw-step fault protection active.".into();
+                return Task::none();
+            }
+            if context.rigid_fit.input_unreliable().is_some() {
+                context.dynamic_masking_notice = "Acknowledge or restart the latched acquisition before enabling dynamic masking.".into();
+                return Task::none();
+            }
+            match dynamic_mask_ranges(context) {
+                Some(ranges) => {
+                    context.rigid_fit.enable_dynamic_masking(ranges);
+                    context.dynamic_masking_notice = if context.offline_replay.is_some() && context.mlx_status.as_ref().is_none_or(|s| !s.ok) {
+                        "RESEARCH: dynamic masking on with the INFERRED, recorded gain 7 / res 0 / 0xC profile (historical replay only).".into()
+                    } else {
+                        "RESEARCH: dynamic masking on with verified sensor settings. Channels start a new 50-frame baseline.".into()
+                    };
+                    write_dynamic_mask_log(context);
+                }
+                None => {
+                    context.dynamic_masking_notice = "Dynamic masking needs verified sensor settings (read hardware settings first).".into();
+                }
+            }
+            Task::none()
+        }
+        Message::RequalifyChannels => {
+            context.rigid_fit.requalify_channels();
+            context.dynamic_masking_notice = "All channels requalifying: hold the magnets still and well inside range for 50 frames.".into();
+            write_dynamic_mask_log(context);
+            Task::none()
+        }
+        Message::ResetTrackingFault if context.raw_step_alert.is_some() => {
+            // Alert reset only. The channel mask is NOT requalified.
+            let reason = context.raw_step_alert.take().unwrap_or_default();
+            context.sensor_traces.acknowledge_raw_steps();
+            context.live_fits.resume_after_input_fault(
+                context.tracking_mode == TrackingMode::Independent
+                    && !context.magnet_setup.recalibration_required,
+            );
+            context.record_tracking_fault_event("manually reset (channel mask unchanged)", context.latest_tracking_frame_us, reason);
             Task::none()
         }
         Message::ResetTrackingFault => {
@@ -2781,6 +2922,7 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
                 return Task::none();
             }
             context.rigid_fit.start_new_acquisition();
+            context.raw_step_alert = None;
             context.sensor_traces.reset_histories();
             context.live_fits.set_fit_enabled(
                 context.tracking_mode == TrackingMode::Independent
@@ -3448,6 +3590,12 @@ fn view(context: &Context) -> Element<'_, Message> {
                         .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     tracking_fault_reset_button(),
                 ].spacing(10))
+            } else if let Some(reason) = &context.raw_step_alert {
+                Element::from(row![
+                    text(format!("SUSPECTED DIGITAL WRAPAROUND — {reason}. Dynamic channel masking (research) excludes affected axes and gates the rigid pose; independent fits are suspended. Resetting this alert does not requalify any channel."))
+                        .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    tracking_fault_reset_button(),
+                ].spacing(10))
             } else {
                 Element::from(text("Input QC: no raw-step fault latched."))
             },
@@ -3484,15 +3632,26 @@ fn view(context: &Context) -> Element<'_, Message> {
                 .unwrap_or_else(|| format!("No accepted fit yet · {} completed / {} rejected",
                     rigid.completed, rigid.rejected))
         };
+        let stale_prefix = if rigid.dynamic.as_ref().is_some_and(|d| d.stale) { "STALE (last valid pose, not current) · " } else { "" };
         let position_line = rigid.translation_from_zero
             .map(|d| {
                 let magnitude = (d[0]*d[0] + d[1]*d[1] + d[2]*d[2]).sqrt();
-                format!("X {:+.2} mm     Y {:+.2} mm     Z {:+.2} mm     |Δr| {:.2} mm",
+                format!("{stale_prefix}X {:+.2} mm     Y {:+.2} mm     Z {:+.2} mm     |Δr| {:.2} mm",
                     d[0], d[1], d[2], magnitude)
             }).unwrap_or_else(|| "XYZ: waiting for accepted fit and zero".into());
         let rotation_line = rigid.rotation_from_zero_deg
-            .map(|angle| format!("Relative rotation: {:.2}°", angle))
+            .map(|angle| format!("{stale_prefix}Relative rotation: {:.2}°", angle))
             .unwrap_or_else(|| "Relative rotation: awaiting fit".into());
+        let dynamic_panel = column![
+            row![
+                checkbox(rigid.dynamic.is_some())
+                    .label("Dynamic channel masking (RESEARCH, opt-in)")
+                    .on_toggle(Message::ToggleDynamicMasking),
+                button("Requalify channels").on_press_maybe(rigid.dynamic.is_some().then_some(Message::RequalifyChannels)),
+            ].spacing(10),
+            text(dynamic_masking_status_text(&rigid, &context.dynamic_masking_notice))
+                .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        ].spacing(6);
         let dicom_panel = container(column![
             text("DICOM Geometry — CT preview"),
             row![
@@ -3948,6 +4107,7 @@ fn view(context: &Context) -> Element<'_, Message> {
             text(position_line.clone()).size(18),
             text(rotation_line.clone()).size(17),
             text(fit_quality.clone()),
+            dynamic_panel,
         ].spacing(12);
         // In the live 6-DOF view, the HDMM-point prediction is the primary
         // motion monitor beside the raw Hall traces. Translation/rotation
@@ -5347,6 +5507,11 @@ pub fn main() -> iced::Result {
     if std::env::args().nth(1).as_deref() == Some("stage-replay") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(stage_replay::run_cli(&args));
+    }
+    if std::env::args().nth(1).as_deref() == Some("mask-replay") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let code = match mask_replay::run_cli(&args) { Ok(()) => 0, Err(e) => { eprintln!("mask-replay: {e}"); 1 } };
+        std::process::exit(code);
     }
     if std::env::args().nth(1).as_deref() == Some("log-benchmark") {
         std::process::exit(logger_benchmark::run_cli());

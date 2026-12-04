@@ -287,3 +287,7 @@ histories for a new run. Explicit profile/background changes and
 `stopping_stream_preserves_rigid_plots_but_invalidates_pending_fit`
 regression test covers the stop behavior.
 
+
+## Dynamic channel masking (research, opt-in)
+
+The default raw-step protection above is unchanged. An opt-in research path classifies every raw axis, fits only retained axes and accepts a pose only after a conditioning check. See [DYNAMIC_CHANNEL_MASKING.md](DYNAMIC_CHANNEL_MASKING.md).

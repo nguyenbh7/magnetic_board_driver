@@ -62,6 +62,12 @@ repeats the peak, the measured drain and the leading part of the executable
 hash. A drain is reported as not measured when the writer ended before
 **Stop Logging**. The `.mlx.json` settings sidecar is unchanged.
 
+With the opt-in dynamic channel masking path active, a third file,
+`<recording>.mask.jsonl`, receives the mask configuration and range provenance,
+every exclusion, recovery, wrap and unknown-branch event, and the status,
+active axes and conditioning of each fit. See
+[../docs/DYNAMIC_CHANNEL_MASKING.md](../docs/DYNAMIC_CHANNEL_MASKING.md).
+
 The native save dialog may also ask for overwrite confirmation. That
 confirmation is *not* the app's security boundary; the atomic exclusive
 open refuses existing files regardless of the dialog result.
