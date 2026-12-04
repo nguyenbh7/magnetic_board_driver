@@ -174,3 +174,12 @@ They cover:
 - pose parity, and wrapped axes kept out of the solver;
 - weak geometry and rank deficiency;
 - stale labelling, and alert reset versus requalification.
+
+## Build and archive
+
+| Item | Value |
+| --- | --- |
+| Implementation commit | `a18133f449812c4eed4af0130a117df9acc1010f` on `research/dynamic-channel-masking` (base `7176d95`) |
+| Release build | `HE_BUILD_REVISION=a18133f… cargo build --release -p app`, rustc and cargo 1.95.0, 15,393,792 bytes, SHA-256 `2130e1d00f3fa84a748ad0694175dface5e6de9308400a3d78dda97e917f0074`. Not deployed |
+| Replay with that build | Summary identical to the pre-commit run except the build field. All three pose tables byte-identical |
+| Encrypted archive (F: and LabNAS) | `backup-20261204-driver-dynamic-masking-validation`, 59 members, ciphertext SHA-256 `55a6707690f8b1b208507bbb42b87399cbebfed91cb8235fe2265f8e4738d760`. Restored from LabNAS: tar hash matched and 59 of 59 members verified |
