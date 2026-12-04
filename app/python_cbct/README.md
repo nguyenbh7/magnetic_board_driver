@@ -209,3 +209,5 @@ The CT geometry remains **unreviewed**, is never authorized for clinical
 tracking, and cannot automatically approve the CT-to-firmware mapping or
 activate a magnetic fit. Real GK DICOM performance and application builds
 must be checked on Windows after this source consolidation.
+
+The archived validation of the spatial detector and how to reproduce it are in [SPATIAL_VALIDATION.md](SPATIAL_VALIDATION.md).
