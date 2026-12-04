@@ -1,5 +1,7 @@
 # Dynamic masking decision packet: HE-MASK-01 to 03 (provisional)
 
+> **Superseded and corrected** by [DYNAMIC_MASKING_FINAL_DECISION_PACKET.md](DYNAMIC_MASKING_FINAL_DECISION_PACKET.md). The bridging leak counts below were confounded by channels wrapped at startup on the reduced rail; with those excluded, bridging leaked 0 injected hidden wraps.
+
 Prepared by Claude Opus as acting lead while Codex quota is exhausted.
 **Everything here is provisional; scientific acceptance is reserved for Codex.**
 Adopted December 1 results (Hall `6c8aca9`) are unchanged. The live app still

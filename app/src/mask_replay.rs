@@ -33,7 +33,7 @@ const BACKGROUND: &str = "gk_20261201/gk_data_background_12012026.bin";
 pub(crate) const CH: usize = 144;
 const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
 
-struct Args { private: PathBuf, inputs: PathBuf, session: PathBuf, out: PathBuf, phase: String, stride: usize, range_scale: f64 }
+struct Args { private: PathBuf, inputs: PathBuf, session: PathBuf, out: PathBuf, phase: String, stride: usize, range_scale: f64, gap_policy: String, explicit_requal_after_s: Option<f64> }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut map = HashMap::new();
@@ -47,6 +47,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         private: get("private")?.into(), inputs: get("inputs")?.into(), session: get("session")?.into(),
         out: get("out")?.into(), phase: map.get("phase").cloned().unwrap_or("all".into()),
         stride: map.get("stride").map(|s| s.parse().unwrap_or(1)).unwrap_or(1).max(1),
+        gap_policy: map.get("gap-policy").cloned().unwrap_or("strict".into()),
+        explicit_requal_after_s: map.get("explicit-requal-after-s").and_then(|s| s.parse().ok()),
         range_scale: map.get("range-scale").and_then(|s| s.parse().ok()).unwrap_or(0.6),
     })
 }
@@ -58,7 +60,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         "tool": "mask-replay", "build": option_env!("HE_BUILD_REVISION").unwrap_or("unstamped"),
         "mask_thresholds": MaskThresholds::default(), "conditioning_thresholds": ConditioningThresholds::default(),
         "noise_mt": DEC01_NOISE_MT, "rotation_scale_mm": crate::rigid_fit::ROTATION_SCALE_MM,
-        "stride": a.stride, "reference_scoring": "not performed; awaiting frozen non-inferiority margins",
+        "stride": a.stride, "gap_policy": a.gap_policy, "explicit_requal_after_s": a.explicit_requal_after_s, "reference_scoring": "not performed; awaiting frozen non-inferiority margins",
     });
     if matches!(a.phase.as_str(), "evidence" | "all") { summary["evidence"] = evidence(&a)?; }
     if matches!(a.phase.as_str(), "freeze" | "all") { summary["conditioning_freeze"] = freeze(&a)?; }
@@ -399,7 +401,21 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
     let mut mask = ChannelMask::new(th.clone(), [Some(range.clone()), Some(range.clone()), Some(range.clone())]);
     let mut dyn_code = vec![0u8; n * CH];
     let mut dyn_branch_ok = true;
+    let p0 = profile(a, name)?;
+    let evidence = a.gap_policy == "evidence";
+    if !matches!(a.gap_policy.as_str(), "strict" | "evidence") { return Err("--gap-policy must be strict or evidence (bridging is not offered)".into()); }
+    let bg0 = |id: usize, s: usize| p0.boards.iter().find(|b| b.raw_board_id as usize == id)
+        .and_then(|b| b.background_raw_mt.as_ref().map(|x| x[s])).unwrap_or([0.0; 3]);
+    let cth0 = ConditioningThresholds::default();
+    let (mut mask_ns, mut attempt_ms, mut attempt_frames) = (Vec::with_capacity(n), Vec::new(), 0usize);
+    let (mut req_accepted, mut req_rejected, mut req_on_adopted_wrapped, mut req_no_reference) = (0u64, 0u64, 0u64, 0u64);
+    let mut req_seed: Option<[f64; 6]> = None;
+    let mut unsupported_since: Option<f64> = None;
+    let mut explicit_requal_t = Vec::<f64>::new();
+    let mut post_requal_wrapped_valid = 0u64;
+    let mut since_explicit: Option<usize> = None;
     for i in 0..n {
+        let clock = std::time::Instant::now();
         for b in 0..3 {
             mask.begin_frame(b, m.frame_id[i], m.base_us[i][b]);
             for s in 0..16 {
@@ -407,9 +423,40 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
                 for ax in 0..3 {
                     let ok = mask.observe(b, s, ax, m.time_us[i][b][s], present.then_some(m.field[i][b][s][ax]));
                     dyn_code[i * CH + idx(b, s, ax)] = if ok { 0 } else { code(mask.exclusion(b, s, ax)).max(1) };
-                    if ok && adopted_branch[i * CH + idx(b, s, ax)] != 0 { dyn_branch_ok = false; }
+                    if ok && adopted_branch[i * CH + idx(b, s, ax)] != 0 { dyn_branch_ok = false; if since_explicit.is_some() { post_requal_wrapped_valid += 1; } }
                 }
             }
+        }
+        mask_ns.push(clock.elapsed().as_nanos() as f64);
+        let pending = (0..3).any(|b| (0..16).any(|s| (0..3).any(|x| mask.gap_pending(b, s, x))));
+        if evidence && pending {
+            let t1 = std::time::Instant::now();
+            let cands = crate::gap_requal::candidates(&mask, &p0, |b, s, x| (m.present[i][b] & (1 << s) != 0).then_some(m.field[i][b][s][x]), &bg0);
+            if !cands.is_empty() {
+                let req = crate::gap_requal::RequalRequest { support: crate::gap_requal::support_observations(&mask, &p0, &m.field[i], &bg0),
+                    candidates: cands, seed: req_seed.unwrap_or(p0.initial_pose), cold_start: req_seed.is_none() };
+                let d = crate::gap_requal::evaluate(&p0, &req, DEC01_NOISE_MT, &cth0);
+                if d.reference.is_some() { req_seed = d.reference; } else { req_no_reference += 1; }
+                req_rejected += d.rejected.len() as u64;
+                req_on_adopted_wrapped += d.accepted.iter().filter(|(b, s, x, _)| adopted_branch[i * CH + idx(*b, *s, *x)] != 0).count() as u64;
+                req_accepted += crate::gap_requal::apply(&mut mask, &d, m.time_us[i][0][0]) as u64;
+                attempt_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+                attempt_frames += 1;
+            }
+        }
+        // Simulated operator: explicit requalification once gap-unknown channels leave a board below
+        // the gate's 12 axes for the configured delay (models the Requalify button).
+        if let Some(delay) = a.explicit_requal_after_s {
+            let short = mask.active_axes().iter().any(|x| *x < 12);
+            if pending && short {
+                let since = *unsupported_since.get_or_insert(m.t_s(i));
+                if m.t_s(i) - since >= delay {
+                    mask.requalify_all(m.time_us[i][0][0], "simulated operator requalification (replay model)");
+                    explicit_requal_t.push(m.t_s(i));
+                    since_explicit = Some(i);
+                    unsupported_since = None;
+                }
+            } else { unsupported_since = None; }
         }
     }
     let events = mask.take_events();
@@ -492,7 +539,7 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
         std::array::from_fn(|b| std::array::from_fn(|s| std::array::from_fn(|ax| f(idx(b, s, ax)))))
     };
     #[derive(Clone)]
-    struct DynRow { row: PoseRow, status: String, cond: f64, smin: f64, rank: usize, axes: [usize; 3], active_boards: usize }
+    struct DynRow { ms: f64, row: PoseRow, status: String, cond: f64, smin: f64, rank: usize, axes: [usize; 3], active_boards: usize }
     let (unmod, adopted_rows, dyn_rows) = std::thread::scope(|scope| {
         let u = scope.spawn(|| {
             let mut last: Option<[f64; 6]> = None;
@@ -522,6 +569,7 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
         let dy = scope.spawn(|| {
             let mut last: Option<[f64; 6]> = None;
             frames.iter().map(|&i| {
+                let clock = std::time::Instant::now();
                 let obs = replay_axis_observations(&p, &m.field[i], &to_valid(&|c| dv(i, c)));
                 let o = fit_masked(&p, &obs, last.unwrap_or(p.initial_pose), last.is_none(), DEC01_NOISE_MT, &cth);
                 let mut row = PoseRow { attempted: true, ..Default::default() };
@@ -529,6 +577,7 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
                 if o.status.is_ok() { row.valid = true; last = Some(row.pose); }
                 let c = o.conditioning.clone();
                 DynRow {
+                    ms: clock.elapsed().as_secs_f64() * 1e3,
                     row, status: match &o.status { Ok(()) => "valid".into(), Err(e) => e.clone() },
                     cond: c.as_ref().map(|c| c.condition).unwrap_or(f64::NAN),
                     smin: c.as_ref().map(|c| c.singular_values[5]).unwrap_or(f64::NAN),
@@ -541,6 +590,7 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
         (u.join().unwrap(), ad.join().unwrap(), dy.join().unwrap())
     });
 
+    let mut fit_ms: Vec<f64> = dyn_rows.iter().map(|r| r.ms).collect();
     // Availability, failure counts and conditioning.
     let count = |f: &dyn Fn(usize) -> bool| frames.iter().enumerate().filter(|(k, _)| f(*k)).count();
     let total = frames.len();
@@ -719,5 +769,16 @@ fn replay(a: &Args, name: &str, rel: &str) -> Result<Value, String> {
         "stationary_repeatability_all_three_common_valid": repeat(2),
         "stationary_repeatability_adopted_and_dynamic_common_valid": repeat(1),
         "stationary_repeatability_own_valid": repeat(0),
+        "gap_policy_run": {
+            "policy": a.gap_policy, "explicit_requalification_times_s": explicit_requal_t,
+            "samples_valid_on_adopted_wrapped_branch_after_explicit_requalification": post_requal_wrapped_valid,
+            "evidence": {"frames_with_attempts": attempt_frames, "accepted": req_accepted, "rejected": req_rejected,
+                "accepted_on_adopted_wrapped_branch": req_on_adopted_wrapped, "attempts_without_gated_support_pose": req_no_reference},
+            "timing": {"frame_interval_s": frame_dt,
+                "mask_us_per_frame_median_p99_max": [quantile(&mut mask_ns.clone(), 0.5) / 1e3, quantile(&mut mask_ns.clone(), 0.99) / 1e3, quantile(&mut mask_ns.clone(), 1.0) / 1e3],
+                "requalification_ms_median_p99_max": [quantile(&mut attempt_ms.clone(), 0.5), quantile(&mut attempt_ms.clone(), 0.99), quantile(&mut attempt_ms.clone(), 1.0)],
+                "requalification_ms_total": attempt_ms.iter().sum::<f64>(),
+                "dynamic_pose_fit_ms_median_p99": [quantile(&mut fit_ms.clone(), 0.5), quantile(&mut fit_ms, 0.99)]},
+        },
     }))
 }

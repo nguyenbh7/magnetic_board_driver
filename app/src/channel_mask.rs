@@ -77,6 +77,17 @@ impl BoardRange {
     }
 }
 
+/// How a channel whose branch became unknown through a sample gap may return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum GapPolicy {
+    /// Production default: only an explicit requalification clears it.
+    #[default]
+    Strict,
+    /// EXPERIMENTAL (HE-MASK-01, provisional): readmit on branch 0 when the
+    /// reading agrees with a gated pose fitted from support channels only.
+    EvidenceExperimental,
+}
+
 /// Frozen before any HDMM or CT scoring. See docs/DYNAMIC_CHANNEL_MASKING.md.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MaskThresholds {
@@ -169,13 +180,16 @@ struct Channel {
     exclusion: Option<Exclusion>,
     invalid_since_us: Option<u64>,
     advisory: bool,
+    /// Readmitted by evidence after a gap. Never counts as trusted support
+    /// for another requalification until an explicit requalification.
+    evidence_derived: bool,
 }
 
 impl Channel {
     fn fresh() -> Self {
         Self {
             trust: Trust::Startup(0), branch: 0, last: None, recovering: false, streak: 0,
-            valid: false, exclusion: Some(Exclusion::Startup), invalid_since_us: None, advisory: false,
+            valid: false, exclusion: Some(Exclusion::Startup), invalid_since_us: None, advisory: false, evidence_derived: false,
         }
     }
 }
@@ -335,6 +349,18 @@ impl ChannelMask {
     /// Last finite raw reading of a channel.
     pub fn last_raw(&self, b: usize, s: usize, a: usize) -> Option<f64> { self.channels[b][s][a].last.map(|x| x.1) }
 
+    /// Last finite reading with its time.
+    pub fn last_sample(&self, b: usize, s: usize, a: usize) -> Option<(u64, f64)> { self.channels[b][s][a].last }
+
+    /// Valid and never evidence-requalified since the last explicit
+    /// requalification: the only channels allowed to support a requalification.
+    pub fn is_support(&self, b: usize, s: usize, a: usize) -> bool {
+        let ch = &self.channels[b][s][a];
+        ch.valid && !ch.evidence_derived
+    }
+
+    pub fn is_evidence_derived(&self, b: usize, s: usize, a: usize) -> bool { self.channels[b][s][a].evidence_derived }
+
     /// Evidence-based requalification after a gap (HE-MASK-01 candidate,
     /// research only). Acts only on a gap-unknown channel; any other unknown
     /// cause still needs a full requalification. The channel returns on
@@ -346,6 +372,7 @@ impl ChannelMask {
         ch.branch = 0;
         ch.recovering = true;
         ch.streak = 0;
+        ch.evidence_derived = true;
         self.push(MaskEvent { time_us, board: b, sensor: s, axis: a, kind: MaskEventKind::Requalified, detail, delay_us: None });
         true
     }

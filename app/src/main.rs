@@ -22,6 +22,7 @@ mod sha256;
 mod channel_mask;
 mod mask_replay;
 mod mask_gap_eval;
+mod gap_requal;
 mod logger_benchmark;
 use raw_logger::{LogIngress, RawLogger, create_new_log, reopen_log_for_append};
 use offline_replay::{OfflineRecording, OfflineReplay, ReplaySpeed};
@@ -111,6 +112,7 @@ enum Message {
     MaskedFitCompleted(rigid_fit::MaskedFitCompletion),
     ToggleDynamicMasking(bool),
     RequalifyChannels,
+    ToggleExperimentalGapRequalification(bool),
     SelectMagnetLocations(MagnetLocationPreset),
     LoadRigidProfile,
     RigidProfilePicked(Option<PathBuf>),
@@ -2860,6 +2862,16 @@ fn update(context: &mut Context, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::ToggleExperimentalGapRequalification(on) => {
+            let policy = if on { channel_mask::GapPolicy::EvidenceExperimental } else { channel_mask::GapPolicy::Strict };
+            if context.rigid_fit.set_gap_policy(policy) {
+                context.dynamic_masking_notice = if on {
+                    "EXPERIMENTAL (HE-MASK-01, provisional): gap channels may return when they agree with a gated pose from trusted channels. Not the production default.".into()
+                } else { "Strict gap rule (default): gaps require explicit requalification.".into() };
+                write_dynamic_mask_log(context);
+            }
+            Task::none()
+        }
         Message::RequalifyChannels => {
             context.rigid_fit.requalify_channels();
             context.dynamic_masking_notice = "All channels requalifying: hold the magnets still and well inside range for 50 frames.".into();
@@ -3649,6 +3661,9 @@ fn view(context: &Context) -> Element<'_, Message> {
                     .label("Dynamic channel masking (RESEARCH, opt-in)")
                     .on_toggle(Message::ToggleDynamicMasking),
                 button("Requalify channels").on_press_maybe(rigid.dynamic.is_some().then_some(Message::RequalifyChannels)),
+                checkbox(context.rigid_fit.gap_policy() == channel_mask::GapPolicy::EvidenceExperimental)
+                    .label("Experimental gap requalification (not default)")
+                    .on_toggle_maybe(rigid.dynamic.is_some().then_some(Message::ToggleExperimentalGapRequalification)),
             ].spacing(10),
             text(dynamic_masking_status_text(&rigid, &context.dynamic_masking_notice))
                 .width(Length::Fill).wrapping(iced::widget::text::Wrapping::WordOrGlyph),

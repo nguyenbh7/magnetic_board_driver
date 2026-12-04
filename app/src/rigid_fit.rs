@@ -1571,6 +1571,8 @@ pub struct DynamicMasking {
     has_displayed_pose: bool,
     suppressed: u64,
     log: Vec<String>,
+    /// Production default Strict. EvidenceExperimental is provisional (HE-MASK-01).
+    pub gap_policy: crate::channel_mask::GapPolicy,
 }
 
 impl DynamicMasking {
@@ -1581,6 +1583,7 @@ impl DynamicMasking {
             mask, noise_mt: DEC01_NOISE_MT, conditioning: ConditioningThresholds::default(),
             last_conditioning: None, pose_status: PoseStatus::NoPose, last_good_time_us: None,
             has_displayed_pose: false, suppressed: 0, log: Vec::new(),
+            gap_policy: crate::channel_mask::GapPolicy::Strict,
         };
         this.log_configuration("enabled");
         this
@@ -1592,6 +1595,7 @@ impl DynamicMasking {
             "event": event, "mask_thresholds": self.mask.thresholds,
             "board_ranges": ranges, "noise_mt": self.noise_mt,
             "conditioning_thresholds": self.conditioning,
+            "gap_policy": self.gap_policy,
             "rotation_scale_mm": ROTATION_SCALE_MM,
         }).to_string());
     }
@@ -1638,6 +1642,7 @@ pub struct MaskedFitJob {
     cold_start: bool,
     noise_mt: [f64; 3],
     thresholds: ConditioningThresholds,
+    requal: Option<crate::gap_requal::RequalRequest>,
 }
 
 #[derive(Debug, Clone)]
@@ -1646,6 +1651,7 @@ pub struct MaskedFitCompletion {
     pub time_us: u64,
     pub outcome: MaskedFitOutcome,
     pub elapsed_ms: f64,
+    pub requal: Option<crate::gap_requal::RequalDecision>,
 }
 
 impl MaskedFitJob {
@@ -1653,8 +1659,9 @@ impl MaskedFitJob {
         let start = Instant::now();
         let outcome = fit_masked(&self.profile, &self.observations, self.seed, self.cold_start,
             self.noise_mt, &self.thresholds);
+        let requal = self.requal.as_ref().map(|r| crate::gap_requal::evaluate(&self.profile, r, self.noise_mt, &self.thresholds));
         MaskedFitCompletion { generation: self.generation, time_us: self.time_us, outcome,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0 }
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0, requal }
     }
 }
 
@@ -1666,6 +1673,19 @@ impl RigidLiveFit {
     pub fn enable_dynamic_masking(&mut self, ranges: [Option<crate::channel_mask::BoardRange>; 3]) {
         self.dynamic = Some(DynamicMasking::new(ranges));
         self.reset_stream();
+    }
+
+    /// Strict when dynamic masking is off.
+    pub fn gap_policy(&self) -> crate::channel_mask::GapPolicy {
+        self.dynamic.as_ref().map(|d| d.gap_policy).unwrap_or_default()
+    }
+
+    /// Returns false when dynamic masking is off.
+    pub fn set_gap_policy(&mut self, policy: crate::channel_mask::GapPolicy) -> bool {
+        let Some(d) = &mut self.dynamic else { return false };
+        d.gap_policy = policy;
+        d.log_configuration("gap_policy_changed");
+        true
     }
 
     pub fn disable_dynamic_masking(&mut self) {
@@ -1756,14 +1776,29 @@ impl RigidLiveFit {
                 observations.push(AxisObservation::new(b, i, *raw, background, axes));
             }
         }
+        let seed = self.result.as_ref().map(|r| r.pose).or(self.reacquisition_seed).unwrap_or(profile.initial_pose);
+        // EXPERIMENTAL gap requalification: support-only reference, candidates
+        // read within half the interpolation limit of the fit instant.
+        let requal = (dynamic.gap_policy == crate::channel_mask::GapPolicy::EvidenceExperimental).then(|| {
+            let bg = |id: usize, s: usize| self.background_raw[id].as_ref().map(|x| x[s])
+                .or_else(|| profile.boards.iter().find(|b| b.raw_board_id as usize == id).and_then(|b| b.background_raw_mt.as_ref().map(|x| x[s])))
+                .unwrap_or([0.0; 3]);
+            let mask = &dynamic.mask;
+            let cands = crate::gap_requal::candidates(mask, profile, |b, s, a| mask.last_sample(b, s, a)
+                .filter(|(t, _)| t.abs_diff(common_t) <= MAX_INTERPOLATION_US / 2).map(|x| x.1), &bg);
+            let support: Vec<AxisObservation> = observations.iter().filter_map(|o| {
+                let axes: [bool; 3] = std::array::from_fn(|a| o.axes[a] && mask.is_support(o.board, o.sensor, a));
+                axes.iter().any(|x| *x).then(|| AxisObservation { axes, ..o.clone() })
+            }).collect();
+            crate::gap_requal::RequalRequest { support, candidates: cands, seed, cold_start: self.result.is_none() }
+        }).filter(|r| !r.candidates.is_empty());
         if observations.is_empty() { return None; }
         self.busy = true;
         self.last_dispatched_us = Some(common_t);
         Some(MaskedFitJob {
             generation: self.generation, time_us: common_t, profile: profile.clone(), observations,
-            seed: self.result.as_ref().map(|r| r.pose).or(self.reacquisition_seed).unwrap_or(profile.initial_pose),
-            cold_start: self.result.is_none(),
-            noise_mt: dynamic.noise_mt, thresholds: dynamic.conditioning.clone(),
+            seed, cold_start: self.result.is_none(),
+            noise_mt: dynamic.noise_mt, thresholds: dynamic.conditioning.clone(), requal,
         })
     }
 
@@ -1772,7 +1807,13 @@ impl RigidLiveFit {
     pub fn apply_masked_completion(&mut self, completion: MaskedFitCompletion) {
         if self.input_unreliable.is_some() || completion.generation != self.generation { return; }
         let Some(dynamic) = self.dynamic.as_mut() else { return; };
-        let MaskedFitCompletion { generation, time_us, outcome, elapsed_ms } = completion;
+        let MaskedFitCompletion { generation, time_us, outcome, elapsed_ms, requal } = completion;
+        if let Some(d) = requal {
+            let n = crate::gap_requal::apply(&mut dynamic.mask, &d, time_us);
+            dynamic.drain_mask_events();
+            dynamic.log.push(serde_json::json!({"event": "gap_requalification_experimental", "time_us": time_us,
+                "applied": n, "decision": d}).to_string());
+        }
         dynamic.last_conditioning = outcome.conditioning.clone();
         dynamic.log.push(serde_json::json!({
             "event": "fit", "time_us": time_us,
@@ -4540,7 +4581,7 @@ mod dynamic_masking_tests {
         assert!(checked);
         assert!(live.summary().dynamic.unwrap().counters.wraps_away >= 1);
         // A failed check suppresses the current pose and labels the displayed one stale.
-        let fake = MaskedFitCompletion { generation: live.generation, time_us: time + 1, elapsed_ms: 1.0,
+        let fake = MaskedFitCompletion { generation: live.generation, time_us: time + 1, elapsed_ms: 1.0, requal: None,
             outcome: MaskedFitOutcome { result: None, converged: false, conditioning: None, status: Err("condition 99.0".into()) } };
         live.busy = true;
         live.apply_masked_completion(fake);
@@ -4567,5 +4608,150 @@ mod dynamic_masking_tests {
         live.disable_dynamic_masking();
         assert!(!live.dynamic_enabled());
         assert!(live.summary().dynamic.is_none());
+    }
+
+    // ---- EXPERIMENTAL evidence gap requalification (HE-MASK-01, provisional)
+
+    use crate::gap_requal::{evaluate, RequalRequest};
+
+    fn wide() -> BoardRange { BoardRange::verified(0, 0, 0xC).unwrap() }
+
+    fn single(p: &RigidProfile, raw: &[[[f64; 3]; 16]; 3], b: usize, s: usize, a: usize, v: f64) -> (usize, usize, usize, AxisObservation, f64) {
+        let board = p.boards.iter().find(|x| x.raw_board_id as usize == b).unwrap();
+        let mut r = raw[b][s];
+        r[a] = v;
+        let mut axes = [false; 3];
+        axes[a] = true;
+        let bg = board.background_raw_mt.as_ref().map(|x| x[s]).unwrap_or([0.0; 3]);
+        (b, s, a, AxisObservation::new(board, s, r, bg, axes), wide().axes[a].half_range_mt)
+    }
+
+    fn request(p: &RigidProfile, raw: &[[[f64; 3]; 16]; 3], support: [[[bool; 3]; 16]; 3],
+               cands: Vec<(usize, usize, usize, f64)>, seed: [f64; 6]) -> RequalRequest {
+        RequalRequest {
+            support: replay_axis_observations(p, raw, &support),
+            candidates: cands.into_iter().map(|(b, s, a, v)| single(p, raw, b, s, a, v)).collect(),
+            seed, cold_start: false,
+        }
+    }
+
+    #[test]
+    fn evidence_accepts_true_branch_and_rejects_a_period_shift_from_a_support_only_pose() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        let period = wide().axes[0].period_mt();
+        let mut support = all_valid();
+        for s in 0..4 { support[0][s] = [false; 3]; }   // candidates are never support
+        let cands = vec![(0, 0, 0, raw[0][0][0]), (0, 1, 1, raw[0][1][1] + period), (0, 2, 2, raw[0][2][2] - wide().axes[2].period_mt())];
+        let d = evaluate(&p, &request(&p, &raw, support, cands, TRUTH), DEC01_NOISE_MT, &ConditioningThresholds::default());
+        assert_eq!(d.reference_status, "gated");
+        assert_eq!(d.accepted.iter().map(|x| (x.0, x.1, x.2)).collect::<Vec<_>>(), vec![(0, 0, 0)]);
+        assert_eq!(d.rejected.len(), 2);
+    }
+
+    #[test]
+    fn evidence_never_accepts_without_a_gated_support_pose() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        let th = ConditioningThresholds::default();
+        // All boards lost: no support at all.
+        let d = evaluate(&p, &request(&p, &raw, [[[false; 3]; 16]; 3], vec![(0, 0, 0, raw[0][0][0])], TRUTH), DEC01_NOISE_MT, &th);
+        assert!(d.reference.is_none() && d.accepted.is_empty(), "{d:?}");
+        // One whole board lost: two boards fail the three-board gate.
+        let support: [[[bool; 3]; 16]; 3] = std::array::from_fn(|b| [[b != 1; 3]; 16]);
+        let d = evaluate(&p, &request(&p, &raw, support, vec![(1, 0, 0, raw[1][0][0])], TRUTH), DEC01_NOISE_MT, &th);
+        assert!(d.reference.is_none() && d.accepted.is_empty(), "{d:?}");
+    }
+
+    #[test]
+    fn self_consistent_shifted_group_is_rejected_because_it_never_enters_the_reference() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        // Half of board 0, all shifted by one period together (correlated hidden wraps):
+        // exactly consistent with each other, wrong against the support pose.
+        let mut support = all_valid();
+        let mut cands = Vec::new();
+        for s in 0..8 { support[0][s] = [false; 3]; for a in 0..3 { cands.push((0, s, a, raw[0][s][a] + wide().axes[a].period_mt())); } }
+        let d = evaluate(&p, &request(&p, &raw, support, cands, TRUTH), DEC01_NOISE_MT, &ConditioningThresholds::default());
+        assert_eq!(d.reference_status, "gated");
+        assert!(d.accepted.is_empty(), "{:?}", d.accepted);
+        assert_eq!(d.rejected.len(), 24);
+    }
+
+    #[test]
+    fn corrupted_support_or_a_bad_seed_never_admits_a_wrapped_candidate() {
+        let p = synthetic_profile();
+        let mut raw = raw_fields(&p, TRUTH);
+        let wrapped = raw[0][0][0] + wide().axes[0].period_mt();
+        for s in 0..16 { raw[1][s][2] += 2.0; }   // biased support board: wrong or rejected pose
+        let mut support = all_valid();
+        support[0][0] = [false; 3];
+        for seed in [TRUTH, [9.0, -9.0, 20.0, 0.3, -0.3, 0.3]] {
+            let d = evaluate(&p, &request(&p, &raw, support, vec![(0, 0, 0, wrapped)], seed), DEC01_NOISE_MT, &ConditioningThresholds::default());
+            assert!(d.accepted.is_empty(), "seed {seed:?}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn evidence_requalified_channels_never_support_until_explicit_requalification() {
+        use crate::channel_mask::{ChannelMask, MaskThresholds};
+        let r = wide();
+        let mut m = ChannelMask::new(MaskThresholds::default(), [Some(r.clone()), Some(r.clone()), Some(r.clone())]);
+        let mut t = 0u64;
+        for _ in 0..60 { t += 29_000; m.observe(0, 0, 0, t, Some(1.0)); }
+        assert!(m.is_support(0, 0, 0));
+        t += 1_000_000;
+        m.observe(0, 0, 0, t, Some(1.0));
+        assert!(m.gap_pending(0, 0, 0) && !m.is_valid(0, 0, 0));
+        assert!(m.requalify_gap_channel(0, 0, 0, t, "test".into()));
+        for _ in 0..12 { t += 29_000; m.observe(0, 0, 0, t, Some(1.0)); }
+        assert!(m.is_valid(0, 0, 0), "recovery streak completed");
+        assert!(!m.is_support(0, 0, 0), "evidence-derived channel must not support others");
+        m.requalify_all(t, "explicit");
+        for _ in 0..60 { t += 29_000; m.observe(0, 0, 0, t, Some(1.0)); }
+        assert!(m.is_support(0, 0, 0));
+        // Only gap-unknown channels are eligible.
+        m.observe(0, 0, 0, t + 29_000, Some(1.0 + 0.4 * r.axes[0].period_mt()));
+        assert!(!m.gap_pending(0, 0, 0) && !m.requalify_gap_channel(0, 0, 0, t, "x".into()));
+    }
+
+    #[test]
+    fn live_experimental_policy_readmits_partial_gaps_but_not_whole_stream_loss() {
+        let p = synthetic_profile();
+        let raw = raw_fields(&p, TRUTH);
+        let mut live = RigidLiveFit::default();
+        live.set_profile(p.clone());
+        live.set_presence(BoardPresence { board_mask: 0b111, sensor_masks: [0xffff; 3] });
+        live.enable_dynamic_masking([Some(wide()), Some(wide()), Some(wide())]);
+        assert_eq!(live.gap_policy(), crate::channel_mask::GapPolicy::Strict, "strict is the default");
+        assert!(live.set_gap_policy(crate::channel_mask::GapPolicy::EvidenceExperimental));
+        let (mut time, mut id) = (1_000_000u64, 0u32);
+        let mut step = |live: &mut RigidLiveFit, drop_b0: u16, time: &mut u64, id: &mut u32| {
+            *id += 1; *time += 29_000;
+            for b in 0..3u16 {
+                let mut f = frame(b, *id, *time + b as u64, &raw[b as usize]);
+                if b == 0 { f.sensor_mask &= !drop_b0; }
+                if let Some(job) = live.receive_frame_dynamic(&f, true) { live.apply_masked_completion(job.run()); }
+            }
+        };
+        for _ in 0..60 { step(&mut live, 0, &mut time, &mut id); }
+        assert_eq!(live.summary().dynamic.unwrap().pose_status, PoseStatus::Valid);
+        // Partial gap: four sensors of board 0 missing for ~0.45 s.
+        for _ in 0..15 { step(&mut live, 0x000f, &mut time, &mut id); }
+        step(&mut live, 0, &mut time, &mut id);
+        let d = live.dynamic.as_ref().unwrap();
+        assert!((0..4).all(|s| d.mask.gap_pending(0, s, 0) || d.mask.is_evidence_derived(0, s, 0)));
+        for _ in 0..20 { step(&mut live, 0, &mut time, &mut id); }
+        let d = live.dynamic.as_ref().unwrap();
+        assert!((0..4).all(|s| (0..3).all(|a| d.mask.is_valid(0, s, a) && d.mask.is_evidence_derived(0, s, a))), "readmitted after evidence and recovery");
+        // Whole-stream loss: one second with no frames from any board.
+        time += 1_000_000;
+        for _ in 0..30 { step(&mut live, 0, &mut time, &mut id); }
+        let d = live.dynamic.as_ref().unwrap();
+        assert_eq!(d.mask.active_axes(), [0, 0, 0], "no support, nothing readmitted");
+        assert_ne!(live.summary().dynamic.unwrap().pose_status, PoseStatus::Valid);
+        live.requalify_channels();
+        for _ in 0..60 { step(&mut live, 0, &mut time, &mut id); }
+        assert_eq!(live.summary().dynamic.unwrap().pose_status, PoseStatus::Valid, "explicit requalification restores the pose");
     }
 }
