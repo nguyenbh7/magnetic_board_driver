@@ -118,3 +118,8 @@ app.exe mask-replay --private <hall data/private> --inputs <inputs> --session <s
 app.exe mask-replay ... --phase gap --range-scale 0.8
 python -I app/python_cbct/validation/score_dynamic_masking_references.py --hall <hall 6c8aca9> --private <private> --poses <out> --out <scores>
 ```
+
+## Build and archive
+
+- Candidate build: commit `f5e2204e0a1cd033456d7c8d9f4c2e2c593c4fb1`, stamped, 15,589,376 bytes, SHA-256 `872b00199fe6a44dd90bc2070ee36c75f1676ed6d3b586f4072d2d57e0110787`. Not deployed; default gap policy Strict.
+- Encrypted set `backup-20261204-driver-dynamic-masking-decisions` on F: and LabNAS: 22 members (including the previously unarchived provisional scoring and v1 gap evaluation, the actual-range replay, v2 fault injection and the candidate exe). Ciphertext SHA-256 `e3d08048234a3481e71fa02f3a8d8a3d6f1980ab1ade1e8dca90491d901d8acd`. Restored from LabNAS: tar hash matched, 22 of 22 verified.
