@@ -326,6 +326,30 @@ impl ChannelMask {
         true
     }
 
+    /// True when the channel's branch is unknown because of a sample gap.
+    /// Research hook for the HE-MASK-01 evidence policy; not used live.
+    pub fn gap_pending(&self, b: usize, s: usize, a: usize) -> bool {
+        matches!(self.channels[b][s][a].trust, Trust::Unknown(UnknownCause::Gap))
+    }
+
+    /// Last finite raw reading of a channel.
+    pub fn last_raw(&self, b: usize, s: usize, a: usize) -> Option<f64> { self.channels[b][s][a].last.map(|x| x.1) }
+
+    /// Evidence-based requalification after a gap (HE-MASK-01 candidate,
+    /// research only). Acts only on a gap-unknown channel; any other unknown
+    /// cause still needs a full requalification. The channel returns on
+    /// branch 0 and must still complete the recovery streak.
+    pub fn requalify_gap_channel(&mut self, b: usize, s: usize, a: usize, time_us: u64, detail: String) -> bool {
+        if !self.gap_pending(b, s, a) { return false; }
+        let ch = &mut self.channels[b][s][a];
+        ch.trust = Trust::Trusted;
+        ch.branch = 0;
+        ch.recovering = true;
+        ch.streak = 0;
+        self.push(MaskEvent { time_us, board: b, sensor: s, axis: a, kind: MaskEventKind::Requalified, detail, delay_us: None });
+        true
+    }
+
     pub fn is_valid(&self, b: usize, s: usize, a: usize) -> bool { self.channels[b][s][a].valid }
     pub fn exclusion(&self, b: usize, s: usize, a: usize) -> Option<Exclusion> {
         let ch = &self.channels[b][s][a];

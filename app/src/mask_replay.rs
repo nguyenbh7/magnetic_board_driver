@@ -24,16 +24,16 @@ use crate::rigid_fit::{
     ConditioningThresholds, RigidProfile, DEC01_NOISE_MT,
 };
 
-const RECORDINGS: [(&str, &str); 3] = [
+pub(crate) const RECORDINGS: [(&str, &str); 3] = [
     ("data1", "gk_20261201_unanalyzed/gk_data_12012026.bin"),
     ("data2", "gk_20261201_unanalyzed/gk_data2_12012026.bin"),
     ("data3", "gk_20261201/gk_data3_12012026.bin"),
 ];
 const BACKGROUND: &str = "gk_20261201/gk_data_background_12012026.bin";
-const CH: usize = 144;
+pub(crate) const CH: usize = 144;
 const RAD_TO_DEG: f64 = 180.0 / std::f64::consts::PI;
 
-struct Args { private: PathBuf, inputs: PathBuf, session: PathBuf, out: PathBuf, phase: String, stride: usize }
+struct Args { private: PathBuf, inputs: PathBuf, session: PathBuf, out: PathBuf, phase: String, stride: usize, range_scale: f64 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut map = HashMap::new();
@@ -47,6 +47,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         private: get("private")?.into(), inputs: get("inputs")?.into(), session: get("session")?.into(),
         out: get("out")?.into(), phase: map.get("phase").cloned().unwrap_or("all".into()),
         stride: map.get("stride").map(|s| s.parse().unwrap_or(1)).unwrap_or(1).max(1),
+        range_scale: map.get("range-scale").and_then(|s| s.parse().ok()).unwrap_or(0.6),
     })
 }
 
@@ -73,6 +74,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         for r in results { let (k, v) = r?; replays.insert(k, v); }
         summary["replay"] = Value::Object(replays);
     }
+    if a.phase == "gap" { summary["gap_policy_fault_injection"] = crate::mask_gap_eval::run(&a.private, &a.inputs, a.range_scale)?; }
     let path = a.out.join(format!("summary_{}.json", a.phase));
     std::fs::write(&path, serde_json::to_string_pretty(&summary).unwrap()).map_err(|e| e.to_string())?;
     println!("wrote {}", path.display());
@@ -81,22 +83,22 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
 // ----------------------------------------------------------------- matching
 
-struct Matched {
-    frame_id: Vec<u32>,
-    base_us: Vec<[u64; 3]>,
-    time_us: Vec<[[u64; 16]; 3]>,
-    present: Vec<[u16; 3]>,
-    field: Vec<[[[f64; 3]; 16]; 3]>,
-    t0_us: u64,
+pub(crate) struct Matched {
+    pub(crate) frame_id: Vec<u32>,
+    pub(crate) base_us: Vec<[u64; 3]>,
+    pub(crate) time_us: Vec<[[u64; 16]; 3]>,
+    pub(crate) present: Vec<[u16; 3]>,
+    pub(crate) field: Vec<[[[f64; 3]; 16]; 3]>,
+    pub(crate) t0_us: u64,
 }
 
 impl Matched {
-    fn t_s(&self, i: usize) -> f64 { (self.base_us[i][1] - self.t0_us) as f64 * 1e-6 }
+    pub(crate) fn t_s(&self, i: usize) -> f64 { (self.base_us[i][1] - self.t0_us) as f64 * 1e-6 }
 }
 
 /// Pair the three boards on the firmware frame id, first occurrence, as the
 /// adopted `match_streams` does. Nothing is interpolated.
-fn match_frames(rec: &OfflineRecording) -> Matched {
+pub(crate) fn match_frames(rec: &OfflineRecording) -> Matched {
     let mut first: [BTreeMap<u32, &BoardFrame>; 3] = Default::default();
     let mut t0 = u64::MAX;
     for f in rec.board_frames() {
@@ -120,9 +122,9 @@ fn match_frames(rec: &OfflineRecording) -> Matched {
     m
 }
 
-fn idx(b: usize, s: usize, a: usize) -> usize { (b * 16 + s) * 3 + a }
+pub(crate) fn idx(b: usize, s: usize, a: usize) -> usize { (b * 16 + s) * 3 + a }
 
-fn load(private: &Path, rel: &str) -> Result<std::sync::Arc<OfflineRecording>, String> {
+pub(crate) fn load(private: &Path, rel: &str) -> Result<std::sync::Arc<OfflineRecording>, String> {
     OfflineRecording::load(&private.join(rel))
 }
 
@@ -343,7 +345,7 @@ fn code_name(c: u8) -> String {
     }
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> { std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())) }
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> { std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())) }
 
 #[derive(Default, Clone, Copy)]
 struct PoseRow { valid: bool, pose: [f64; 6], rmse: f64, attempted: bool }

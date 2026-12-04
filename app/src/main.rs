@@ -21,6 +21,7 @@ mod raw_logger;
 mod sha256;
 mod channel_mask;
 mod mask_replay;
+mod mask_gap_eval;
 mod logger_benchmark;
 use raw_logger::{LogIngress, RawLogger, create_new_log, reopen_log_for_append};
 use offline_replay::{OfflineRecording, OfflineReplay, ReplaySpeed};

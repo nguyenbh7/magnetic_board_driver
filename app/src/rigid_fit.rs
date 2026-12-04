@@ -1284,6 +1284,16 @@ fn magnet_sources(profile: &RigidProfile, pose: [f64; 6]) -> Vec<Vec<([f64; 3], 
     }).collect()
 }
 
+/// Modeled field on each observation's raw axes at `pose`, in the same units
+/// as `measured_raw_mt`. Used by the gap requalification research test.
+pub fn predicted_raw_mt(profile: &RigidProfile, observations: &[AxisObservation], pose: [f64; 6]) -> Vec<[f64; 3]> {
+    let sources = magnet_sources(profile, pose);
+    observations.iter().map(|o| {
+        let modeled = predict(o.sensor_mm, &sources);
+        std::array::from_fn(|j| dot(o.world_to_raw[j], modeled))
+    }).collect()
+}
+
 /// Residual rows of retained axes only. A sensor with all three axes kept
 /// contributes world rows identical to `residual`; a partially kept sensor
 /// contributes raw-axis rows, so an excluded axis never enters the fit.
